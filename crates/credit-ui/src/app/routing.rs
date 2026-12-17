@@ -533,7 +533,7 @@ impl AppView {
                                     "sel-gwmodel",
                                     model_list
                                         .iter()
-                                        .map(|m| (m.clone(), m.clone()))
+                                        .map(|(id, name)| (id.clone(), name.clone()))
                                         .collect::<Vec<_>>(),
                                     self.gw_test_model.as_deref().unwrap_or(""),
                                     "gwmodel",

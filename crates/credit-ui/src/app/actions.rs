@@ -469,7 +469,7 @@ impl AppView {
         self.gw_test_status = t("fetching_models").to_string();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let models: Vec<String> = backend::bg(async move {
+            let models: Vec<(String, String)> = backend::bg(async move {
                 let client = reqwest::Client::new();
                 let resp = client.get(format!("{base}/v1/models")).send().await;
                 let json = match resp {
@@ -477,7 +477,13 @@ impl AppView {
                     Err(_) => None,
                 };
                 json.and_then(|j| j.get("data").and_then(|d| d.as_array()).cloned())
-                    .map(|arr| arr.iter().filter_map(|m| m.get("id").and_then(|x| x.as_str()).map(String::from)).collect())
+                    .map(|arr| arr.iter().filter_map(|m| {
+                        let id = m.get("id").and_then(|x| x.as_str())?.trim();
+                        if id.is_empty() { return None; }
+                        let name = m.get("name").and_then(|x| x.as_str()).map(str::trim)
+                            .filter(|s| !s.is_empty()).unwrap_or(id);
+                        Some((id.to_string(), name.to_string()))
+                    }).collect())
                     .unwrap_or_default()
             }).await.unwrap_or_default();
             this.update(cx, |v, cx| {

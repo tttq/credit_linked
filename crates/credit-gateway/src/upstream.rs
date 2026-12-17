@@ -1412,18 +1412,10 @@ impl AnthropicPump {
 
 // ============================ Qoder ============================
 
-/// Qoder 模型清单：云端 chat 的模型是网关自动路由（"auto"），
-/// 公开目录无 models 端点 → 静态发布网关模型。
-///
-/// 2026-11-19 逆向校准（Qoder CN 0.5.14）：
-/// - 权威目录来自客户端 worker `models.list`（GET gateway.qoder.com.cn/algo/api/v2/model/list，
-///   需 Cosy 签名）live 拉取，共 14 个；完整快照见 `docs/qoder-catalog-live-2026-11-19.json`。
-/// - `efficient` / `performance` / `ultimate` 已被官方删除（上游实测 invalid_model_error），
-///   旧清单里的 `lite`/`cmodel`/`gm51model`/`q37fmodel`/`qmodel` 也已下架（部分仍可路由，不再对外发布）。
-/// - 新增 `jmodel`(Step-5-Preview) / `qmodel_latest_preview`(Qwen4-Max-Preview)；
-///   `qmodel_latest` 线上显示名已变为 Qwen4-Max。
-pub async fn qoder_fetch_models(_cred: &Cred) -> Result<Vec<ModelInfo>, PlatformError> {
-    Ok([
+/// Qoder 静态兜底目录：live 目录不可用时至少保留常用模型。
+/// `hmodel` 是 Qoder CN 客户端运行时实际使用的 model key，界面显示名为 HungerG。
+fn qoder_static_models() -> Vec<ModelInfo> {
+    let mut models: Vec<ModelInfo> = [
         ("auto", "Auto", 200_000u64),
         ("fast", "Fast", 200_000),
         ("qmodel_latest", "Qwen4-Max", 1_000_000),
@@ -1441,9 +1433,134 @@ pub async fn qoder_fetch_models(_cred: &Cred) -> Result<Vec<ModelInfo>, Platform
     ].into_iter().map(|(id, name, ctx)| ModelInfo {
         id: id.into(), name: name.into(), context_window: Some(ctx),
         max_tokens: None, credit_multiplier: None,
-        // 当前目录 14 个模型全部 isVl=true（原生多模态）
         supports_images: Some(true),
-    }).collect())
+    }).collect();
+    models.push(ModelInfo {
+        id: "hmodel".into(),
+        name: "HungerG".into(),
+        context_window: Some(200_000),
+        max_tokens: None,
+        credit_multiplier: None,
+        supports_images: None,
+    });
+    models
+}
+
+fn qoder_first_str<'a>(m: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| m.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+}
+
+fn qoder_first_u64(m: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| m.get(*k).and_then(|v| {
+        v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    }))
+}
+
+fn qoder_first_bool(m: &Value, keys: &[&str]) -> Option<bool> {
+    keys.iter().find_map(|k| m.get(*k).and_then(Value::as_bool))
+}
+
+/// 解析 Qoder live 目录，兼容原始 snake_case 与客户端转换后的 camelCase 结构。
+pub fn parse_qoder_models(v: &Value) -> Vec<ModelInfo> {
+    let arr = if let Some(arr) = v.as_array() {
+        arr
+    } else {
+        let Some(arr) = v.get("app")
+            .or_else(|| v.get("qcode"))
+            .or_else(|| v.get("models"))
+            .or_else(|| v.pointer("/data/models"))
+            .or_else(|| v.pointer("/data/app"))
+            .or_else(|| v.pointer("/data/list"))
+            .or_else(|| v.pointer("/result/models"))
+            .or_else(|| v.get("data").filter(|d| d.is_array()))
+            .or_else(|| v.get("result").filter(|d| d.is_array()))
+            .or_else(|| v.get("list").filter(|d| d.is_array()))
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        arr
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for m in arr {
+        let enabled = qoder_first_bool(m, &["enable", "isEnabled", "is_enabled"]).unwrap_or(true);
+        if !enabled { continue; }
+        let Some(id) = qoder_first_str(m, &["key", "value", "modelKey", "model_key", "modelId", "model_id", "model"]) else { continue };
+        if !seen.insert(id.to_string()) { continue; }
+        let name = qoder_first_str(m, &["display_name", "displayName", "name", "model_name", "modelName"])
+            .unwrap_or(id).to_string();
+        out.push(ModelInfo {
+            id: id.to_string(),
+            name,
+            context_window: qoder_first_u64(m, &["max_input_tokens", "maxInputTokens", "context_window", "contextWindow", "default_context_window", "defaultContextWindow"]),
+            max_tokens: qoder_first_u64(m, &["max_output_tokens", "maxOutputTokens", "max_tokens", "maxTokens"]),
+            credit_multiplier: qoder_first_u64(m, &["price_factor_milli", "priceFactorMilli"])
+                .map(|v| v as f64 / 1000.0)
+                .or_else(|| m.get("price_factor").or_else(|| m.get("priceFactor")).and_then(Value::as_f64)),
+            supports_images: qoder_first_bool(m, &["is_vl", "isVl", "supports_images", "supportsImages"]),
+        });
+    }
+    out
+}
+
+/// Qoder 模型清单：优先拉取账号 live 目录，失败时回退静态清单。
+/// live 目录按账号权益返回，可包含静态快照之后新增的模型（如 HungerG/hmodel）。
+pub async fn qoder_fetch_models(cred: &Cred) -> Result<Vec<ModelInfo>, PlatformError> {
+    let fallback = qoder_static_models();
+    let signed = match qoder_sign(&json!({
+        "op": "models",
+        "deviceToken": cred.token,
+        "endpoint": "https://gateway.qoder.com.cn",
+    })).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[qoder] live model catalog sign failed, using static fallback: {e}");
+            return Ok(fallback);
+        }
+    };
+    let Some(url) = signed.get("url").and_then(Value::as_str) else {
+        return Ok(fallback);
+    };
+    let mut req = http_client().get(url);
+    if let Some(headers) = signed.get("headers").and_then(Value::as_object) {
+        for (k, v) in headers {
+            if let Some(sv) = v.as_str() {
+                req = req.header(k, sv);
+            }
+        }
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[qoder] live model catalog request failed, using static fallback: {e}");
+            return Ok(fallback);
+        }
+    };
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        let text = resp.text().await.unwrap_or_default();
+        eprintln!("[qoder] live model catalog HTTP {status}, using static fallback: {}", truncate(&text, 200));
+        return Ok(fallback);
+    }
+    let v: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[qoder] live model catalog JSON invalid, using static fallback: {e}");
+            return Ok(fallback);
+        }
+    };
+    let mut models = parse_qoder_models(&v);
+    if models.is_empty() {
+        eprintln!("[qoder] live model catalog empty, using static fallback: {}", truncate(&v.to_string(), 1200));
+        return Ok(fallback);
+    }
+    for m in fallback {
+        if !models.iter().any(|x| x.id == m.id) {
+            models.push(m);
+        }
+    }
+    Ok(models)
 }
 
 /// Qoder 签名 sidecar 常驻进程（每进程一个，stdio 协议）
@@ -2294,6 +2411,56 @@ fn decode_qoder_envelope(data: &str) -> Option<StreamEvent> {
 #[doc(hidden)]
 pub fn qoder_envelope_event(data: &str) -> Option<StreamEvent> {
     decode_qoder_envelope(data)
+}
+
+#[cfg(test)]
+mod qoder_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn parses_live_hungerg_model() {
+        let v = json!({
+            "app": [{
+                "key": "hmodel",
+                "display_name": "HungerG",
+                "enable": true,
+                "max_input_tokens": 262144,
+                "max_output_tokens": 32768,
+                "is_vl": true,
+                "price_factor": 0.5
+            }]
+        });
+        let models = parse_qoder_models(&v);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "hmodel");
+        assert_eq!(models[0].name, "HungerG");
+        assert_eq!(models[0].context_window, Some(262_144));
+        assert_eq!(models[0].max_tokens, Some(32_768));
+        assert_eq!(models[0].supports_images, Some(true));
+        assert_eq!(models[0].credit_multiplier, Some(0.5));
+    }
+
+    #[test]
+    fn filters_disabled_and_deduplicates_models() {
+        let v = json!({
+            "models": [
+                {"key": "hmodel", "displayName": "HungerG", "isEnabled": true},
+                {"key": "hmodel", "displayName": "duplicate", "isEnabled": true},
+                {"key": "retired", "displayName": "Retired", "isEnabled": false}
+            ]
+        });
+        let models = parse_qoder_models(&v);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "hmodel");
+        assert_eq!(models[0].name, "HungerG");
+    }
+
+    #[test]
+    fn static_fallback_contains_hungerg() {
+        let models = qoder_static_models();
+        let h = models.iter().find(|m| m.id == "hmodel").unwrap();
+        assert_eq!(h.name, "HungerG");
+    }
 }
 
 #[cfg(test)]

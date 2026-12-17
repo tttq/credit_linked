@@ -56,13 +56,11 @@ async function getContext() {
   }
   return _ctx
 }
-export async function prepareWithToken(request) {
-  // 真实凭据路径：device token → generate_runtime_auth_fields → QoderContext → prepareInferRequest
+async function createTokenContext(request) {
   __RUN_ALL_MODULES()
   await ensureWasm()
   const auth = globalThis.__QODER_AUTH_GETTERS ?? {}
   const wasm = getWasmInstance()
-  // 1. 用 device token 拉 userinfo（uid/orgId）
   const uiResp = await fetch((request.openapiBase ?? 'https://openapi.qoder.com.cn') + '/api/v1/userinfo', {
     headers: { Authorization: 'Bearer ' + request.deviceToken, 'Cosy-ClientType': '10' },
     signal: AbortSignal.timeout(20000),
@@ -71,7 +69,6 @@ export async function prepareWithToken(request) {
   if (!uiResp.ok) throw new Error('userinfo HTTP ' + uiResp.status + ': ' + JSON.stringify(ui).slice(0, 200))
   const uid = String(ui.id ?? ui.user_id ?? ui.uid ?? '')
   if (!uid) throw new Error('userinfo missing uid')
-  // 2. 生成 runtime auth fields
   const fieldsJson = wasm.generate_runtime_auth_fields(JSON.stringify({
     uid,
     security_oauth_token: request.deviceToken,
@@ -80,7 +77,6 @@ export async function prepareWithToken(request) {
     data_policy_agreed: true,
   }))
   const fields = JSON.parse(fieldsJson)
-  // 3. 构造上下文（hMc = cachedUserInfo 全量）
   const hMc = JSON.stringify({
     uid, name: ui.name ?? '', email: ui.email ?? '', avatar_url: ui.avatar_url ?? '',
     organization_id: ui.orgId ?? ui.organization_id ?? '',
@@ -92,17 +88,42 @@ export async function prepareWithToken(request) {
   const cosyVersion = process.env.QODER_VERSION ?? '0.5.13'
   const settings = JSON.stringify({ client_type: '5', business_product: 'cli', business_type: 'agent', scene: 'assistant' })
   const ctx = new (auth.QoderContext())(machineId, cosyVersion, hMc, settings)
-  // 4. 签名推理请求
+  return { ctx, uid }
+}
+
+function resultJson(result, requireBody = true) {
+  if (requireBody && result.body === undefined) throw new Error('wasm returned no body')
+  const rawHeaders = result.headerCount > 0 ? result.headers : new Map()
+  const headers = rawHeaders instanceof Map ? Object.fromEntries(rawHeaders) : {}
+  return {
+    url: result.url,
+    ...(result.body === undefined ? {} : { body: Buffer.from(result.body).toString('utf-8') }),
+    headers,
+  }
+}
+
+export async function prepareWithToken(request) {
+  const { ctx, uid } = await createTokenContext(request)
   const result = ctx.prepareInferRequest(
     request.endpoint ?? '',
     typeof request.bodyJson === 'string' ? request.bodyJson : JSON.stringify(request.body ?? {}),
     request.modelKey ?? '',
     request.modelSource ?? '',
   )
-  if (result.body === undefined) throw new Error('wasm returned no body')
-  const rawHeaders = result.headerCount > 0 ? result.headers : new Map()
-  const headers = rawHeaders instanceof Map ? Object.fromEntries(rawHeaders) : {}
-  return { url: result.url, body: Buffer.from(result.body).toString('utf-8'), headers, uid }
+  return { ...resultJson(result), uid }
+}
+
+export async function prepareModelList(request) {
+  const { ctx, uid } = await createTokenContext(request)
+  const result = ctx.prepareRequest(
+    request.endpoint ?? 'https://gateway.qoder.com.cn',
+    '/api/v2/model/list?categories=qcode',
+    'GET',
+    'auth',
+    undefined,
+    JSON.stringify({ Accept: 'application/json' }),
+  )
+  return { ...resultJson(result, false), uid }
 }
 export async function prepareInferRequest(request) {
   const ctx = await getContext()
@@ -119,7 +140,7 @@ export async function prepareInferRequest(request) {
 }
 
 // ===== stdio 签名服务模式 =====
-// 协议：stdin 每行一个 JSON 请求 {deviceToken, endpoint, bodyJson, modelKey, modelSource, machineId?}
+// 协议：stdin 每行一个 JSON 请求 {op:"models", deviceToken, endpoint} 或推理请求 {deviceToken, endpoint, bodyJson, modelKey, modelSource}
 //       stdout 每行一个 JSON 响应 {ok, url, body, headers} | {ok:false, error}
 import { createInterface } from 'node:readline'
 if (process.argv[2] === 'serve') {
@@ -128,7 +149,9 @@ if (process.argv[2] === 'serve') {
     if (!line.trim()) return
     try {
       const req = JSON.parse(line)
-      const r = await prepareWithToken(req)
+      const r = req.op === 'models'
+        ? await prepareModelList(req)
+        : await prepareWithToken(req)
       process.stdout.write(JSON.stringify({ ok: true, url: r.url, body: r.body, headers: r.headers, uid: r.uid }) + '\n')
     } catch (e) {
       process.stdout.write(JSON.stringify({ ok: false, error: e.message }) + '\n')

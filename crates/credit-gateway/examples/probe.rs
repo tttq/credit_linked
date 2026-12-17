@@ -264,19 +264,11 @@ async fn main() -> anyhow::Result<()> {
         }
         "qoder-models-live" => {
             let c = read_cred("qoder").ok_or_else(|| anyhow::anyhow!("no qoder cred"))?;
-            let client = reqwest::Client::builder().build()?;
-            let url = "https://gateway.qoder.com.cn/algo/api/v2/model/list";
-            let resp = client
-                .get(url)
-                .header("Authorization", format!("Bearer {}", c.token))
-                .header("Cosy-ClientType", "10")
-                .header("Accept", "application/json")
-                .header("User-Agent", "Qoder/0.5.14")
-                .send()
-                .await?;
-            let status = resp.status().as_u16();
-            let text = resp.text().await.unwrap_or_default();
-            println!("HTTP {status}\n{}", text.chars().take(3000).collect::<String>());
+            let models = credit_gateway::upstream::qoder_fetch_models(&c).await?;
+            println!("{}", serde_json::to_string_pretty(&json!({
+                "count": models.len(),
+                "models": models,
+            }))?);
         }
         "qoder-raw" => {
             let c = read_cred("qoder").ok_or_else(|| anyhow::anyhow!("no qoder cred"))?;

@@ -178,7 +178,7 @@ pub struct AppView {
     // 路由页
     pub gw_status: Option<serde_json::Value>,
     pub gw_accounts: Option<serde_json::Value>,
-    pub gw_models: Vec<String>,
+    pub gw_models: Vec<(String, String)>,
     pub gw_test_model: Option<String>,
     pub gw_test_status: String,
     pub gw_test_result: String,
