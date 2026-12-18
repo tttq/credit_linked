@@ -126,13 +126,14 @@ jobs:
           fi
           echo "Using makensis: $MAKENSIS"
           VER="${{ steps.ver.outputs.version }}"
+          mkdir -p dist
           SRCDIR="$(cygpath -w "$PWD/target/${{ matrix.target }}/release")"
-          OUTFILE="$(cygpath -w "$PWD/AI-Free-Router-${VER}-windows-x64-setup.exe")"
+          OUTFILE="$(cygpath -w "$PWD/dist/AI-Free-Router-${VER}-windows-x64-setup.exe")"
           ICONFILE="$(cygpath -w "$PWD/crates/credit-ui/assets/app.ico")"
           "$MAKENSIS" \
             //DVERSION="$VER" //DSRCDIR="$SRCDIR" //DOUTFILE="$OUTFILE" //DICONFILE="$ICONFILE" \
             packaging/windows/installer.nsi
-          ls -lh "AI-Free-Router-${VER}-windows-x64-setup.exe"
+          ls -lh "dist/AI-Free-Router-${VER}-windows-x64-setup.exe"
 
       - name: Package installers (macOS / DMG + PKG)
         if: runner.os == 'macOS'
@@ -154,7 +155,7 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: |
-            AI-Free-Router-*.exe
+            dist/*.exe
             dist/*.dmg
             dist/*.pkg
             dist/*.deb
