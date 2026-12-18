@@ -119,11 +119,17 @@ jobs:
         run: |
           set -euo pipefail
           choco install nsis -y --no-progress
+          # choco 把 NSIS 装到 C:\Program Files (x86)\NSIS，但不会刷新当前 shell 的 PATH
+          MAKENSIS="/c/Program Files (x86)/NSIS/makensis.exe"
+          if [ ! -x "$MAKENSIS" ]; then
+            MAKENSIS="$(command -v makensis)"
+          fi
+          echo "Using makensis: $MAKENSIS"
           VER="${{ steps.ver.outputs.version }}"
           SRCDIR="$(cygpath -w "$PWD/target/${{ matrix.target }}/release")"
           OUTFILE="$(cygpath -w "$PWD/AI-Free-Router-${VER}-windows-x64-setup.exe")"
           ICONFILE="$(cygpath -w "$PWD/crates/credit-ui/assets/app.ico")"
-          makensis \
+          "$MAKENSIS" \
             //DVERSION="$VER" //DSRCDIR="$SRCDIR" //DOUTFILE="$OUTFILE" //DICONFILE="$ICONFILE" \
             packaging/windows/installer.nsi
           ls -lh "AI-Free-Router-${VER}-windows-x64-setup.exe"
