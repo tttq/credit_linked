@@ -1,10 +1,13 @@
 name: Release Build
 
-# 唯一打包入口：推送版本 tag（git tag v0.1.8 && git push origin v0.1.8）触发。
+# 唯一打包入口：推送版本 tag（git tag v0.1.2 && git push origin v0.1.2）触发。
 # 1) 把 tag 里的版本号写进 Cargo.toml [workspace.package].version
 #    （credit-ui 经 version.workspace = true 继承 → CARGO_PKG_VERSION 即应用版本，
 #     应用内“检查更新”用它与 GitHub releases/latest 的 tag 动态比较）
-# 2) 各平台编译打包：Windows exe / macOS app(arm64+x64) / Linux 二进制
+# 2) 各平台编译 + 生成**安装程序**（不再是裸二进制）：
+#      Windows: NSIS 安装程序 setup.exe（桌面/开始菜单快捷方式、卸载项、支持 /S 静默）
+#      macOS  : .dmg（拖入 Applications）+ .pkg（直接安装到 /Applications）
+#      Linux  : .deb + .rpm（另附便携 tar.gz）
 # 3) 全部产物附加到与该 tag 对应的 GitHub Release
 #
 # 注意：普通 commit push（含 main）不会触发本工作流，也不会打包任何产物。
@@ -19,21 +22,27 @@ permissions:
 
 jobs:
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
+            name: windows-x64
             target: x86_64-pc-windows-msvc
             artifact: ai-free-router-windows-x64
           - os: macos-latest
+            name: macos-arm64
             target: aarch64-apple-darwin
+            arch_label: arm64
             artifact: ai-free-router-macos-arm64
           - os: macos-latest
+            name: macos-x64
             target: x86_64-apple-darwin
+            arch_label: x64
             artifact: ai-free-router-macos-x64
           - os: ubuntu-22.04
+            name: linux-x64
             target: x86_64-unknown-linux-gnu
             artifact: ai-free-router-linux-x64
     runs-on: ${{ matrix.os }}
@@ -61,10 +70,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          # gpui(Linux/wayland+x11) 编译期依赖：xkbcommon / wayland / fontconfig / freetype
-          sudo apt-get install -y build-essential pkg-config \
+          # gpui(Linux/wayland+x11) 编译期依赖；rpm 用于生成 .rpm 安装包
+          sudo apt-get install -y build-essential pkg-config rpm \
             libxkbcommon-dev libxkbcommon-x11-dev \
-            libwayland-dev libfontconfig1-dev libfreetype-dev
+            libwayland-dev libfontconfig1-dev libfreetype-dev \
+            libx11-dev libxcb1-dev libgl1-mesa-dev libegl1-mesa-dev libvulkan-dev
 
       - name: Sync app version with git tag (vX.Y.Z → Cargo.toml)
         id: ver
@@ -103,66 +113,47 @@ jobs:
       - name: Build (credit-ui)
         run: cargo build --release --target ${{ matrix.target }} -p credit-ui
 
-      - name: Package (windows)
+      - name: Package installer (Windows / NSIS)
         if: runner.os == 'Windows'
         shell: bash
         run: |
+          set -euo pipefail
+          choco install nsis -y --no-progress
           VER="${{ steps.ver.outputs.version }}"
-          cp "target/x86_64-pc-windows-msvc/release/credit-ui.exe" "AI Free Router-${VER}-windows-x64.exe"
-          ls -la "AI Free Router-${VER}-windows-x64.exe"
+          SRCDIR="$(cygpath -w "$PWD/target/${{ matrix.target }}/release")"
+          OUTFILE="$(cygpath -w "$PWD/AI-Free-Router-${VER}-windows-x64-setup.exe")"
+          ICONFILE="$(cygpath -w "$PWD/crates/credit-ui/assets/app.ico")"
+          makensis \
+            //DVERSION="$VER" //DSRCDIR="$SRCDIR" //DOUTFILE="$OUTFILE" //DICONFILE="$ICONFILE" \
+            packaging/windows/installer.nsi
+          ls -lh "AI-Free-Router-${VER}-windows-x64-setup.exe"
 
-      - name: Package (macOS)
+      - name: Package installers (macOS / DMG + PKG)
         if: runner.os == 'macOS'
-        shell: bash
+        env:
+          BIN: target/${{ matrix.target }}/release/credit-ui
+          ARCH_LABEL: ${{ matrix.arch_label }}
         run: |
-          VER="${{ steps.ver.outputs.version }}"
-          case "${{ matrix.target }}" in
-            aarch64-apple-darwin) ARCH=arm64 ;;
-            *) ARCH=x64 ;;
-          esac
-          APP="AI Free Router.app"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp "target/${{ matrix.target }}/release/credit-ui" "$APP/Contents/MacOS/credit-ui"
-          cat > "$APP/Contents/Info.plist" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key><string>AI Free Router</string>
-            <key>CFBundleDisplayName</key><string>AI Free Router</string>
-            <key>CFBundleIdentifier</key><string>com.tttq.credit-linked</string>
-            <key>CFBundleExecutable</key><string>credit-ui</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleVersion</key><string>$VER</string>
-            <key>CFBundleShortVersionString</key><string>$VER</string>
-            <key>LSMinimumSystemVersion</key><string>10.15</string>
-            <key>NSHighResolutionCapable</key><true/>
-          </dict>
-          </plist>
-          EOF
-          # 本地临时签名，保证可双击启动
-          codesign --force --deep --sign - "$APP"
-          tar -czf "AI Free Router-${VER}-macos-${ARCH}.tar.gz" "$APP"
-          ls -la "AI Free Router-${VER}-macos-${ARCH}.tar.gz"
+          bash packaging/macos/package.sh "${{ steps.ver.outputs.version }}"
 
-      - name: Package (linux)
+      - name: Package installers (Linux / DEB + RPM)
         if: runner.os == 'Linux'
-        shell: bash
+        env:
+          BIN: target/${{ matrix.target }}/release/credit-ui
         run: |
-          VER="${{ steps.ver.outputs.version }}"
-          mkdir -p pkg
-          cp "target/x86_64-unknown-linux-gnu/release/credit-ui" pkg/credit-ui
-          chmod +x pkg/credit-ui
-          tar -czf "AI Free Router-${VER}-linux-x64.tar.gz" -C pkg credit-ui
-          ls -la "AI Free Router-${VER}-linux-x64.tar.gz"
+          bash packaging/linux/package.sh "${{ steps.ver.outputs.version }}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: |
-            AI Free Router-*.exe
-            AI Free Router-*.tar.gz
+            AI-Free-Router-*.exe
+            dist/*.dmg
+            dist/*.pkg
+            dist/*.deb
+            dist/*.rpm
+            dist/*.tar.gz
           if-no-files-found: error
 
   release:

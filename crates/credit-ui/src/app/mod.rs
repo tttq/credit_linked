@@ -28,6 +28,16 @@ pub mod routing;
 pub mod settings;
 pub mod actions;
 
+/// macOS 原生交通灯（红/黄/绿）按钮垂直位置：标题栏 42px 高（py(9)+24px logo+py(9)），
+/// 按钮直径 12px，顶部偏移 (42 - 12) / 2 = 15px 在标题栏里正好居中。
+#[cfg(target_os = "macos")]
+pub(crate) const MAC_TRAFFIC_LIGHT_Y: f32 = 15.0;
+
+/// macOS 标题栏左侧为原生交通灯预留的宽度：
+/// 交通灯从 x=9 起，3 个 12px 按钮 + 2 个 8px 间距 = 61px，再留 17px 与 logo 的间隔。
+/// （在 `.when(is_macos, ...)` 里引用，所有平台都要编译到，所以不加 cfg）
+const MAC_TITLE_BAR_LEFT_PAD: f32 = 78.0;
+
 // 主题色：随当前亮/暗模式动态取值（只读一个原子量 + 常量元组，开销极小）
 pub fn accent() -> u32 { crate::theme::current_palette().0 }
 pub fn line_color() -> u32 { crate::theme::current_palette().2 }
@@ -210,6 +220,9 @@ pub struct AppView {
     pub tools_poll_running: bool,
     /// 网关日志刷新/清空进行中（按钮禁用 + 文案变化，给用户可感知的状态）
     pub gw_logs_busy: bool,
+    /// macOS 自绘标题栏拖动：按下左键后置 true，鼠标移动时触发 start_window_move。
+    /// （app_owns_titlebar_drag = true 时 AppKit 不再拖窗口，必须由应用自己发起）
+    pub title_drag_armed: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl AppView {
@@ -267,6 +280,7 @@ impl AppView {
             auto_refresh_started: false,
             tools_poll_running: false,
             gw_logs_busy: false,
+            title_drag_armed: std::rc::Rc::new(std::cell::Cell::new(false)),
         }
     }
 
@@ -470,7 +484,15 @@ impl AppView {
             gpui_kit::linear_color_stop(rgb(topbar_a), 0.0),
             gpui_kit::linear_color_stop(rgb(topbar_b), 1.0));
         let weak = cx.weak_entity();
-        // 自定义标题栏：只保留「最小化」「关闭」两个按钮（不要最大化）。
+        let is_macos = cfg!(target_os = "macos");
+        let drag_down = self.title_drag_armed.clone();
+        let drag_move = self.title_drag_armed.clone();
+        let drag_up = self.title_drag_armed.clone();
+        let drag_out = self.title_drag_armed.clone();
+        // 自定义标题栏：
+        // - Windows / Linux：只保留「最小化」「关闭」两个按钮（不要最大化），画在右侧；
+        // - macOS：用系统原生交通灯（左上角 红=关闭 / 黄=最小化 / 绿=缩放），
+        //   不再在右侧重复画按钮，内容区左侧留出交通灯的位置。
         // 组件 TitleBar 会无条件画出最大化按钮，所以这里自己渲染。
         //
         // 命中区划分（对齐官方 TitleBar）：
@@ -480,6 +502,9 @@ impl AppView {
         // - 最小化/关闭按钮各自声明 WindowControlArea::Min / ::Close，
         //   走平台原生命中（HTMINBUTTON → SW_MINIMIZE，HTCLOSE → WM_CLOSE
         //   → on_window_should_close 回调，弹「后台运行 / 退出程序」二选一）。
+        // - macOS 没有 hit-test 通道（WindowControlArea 无效），且
+        //   app_owns_titlebar_drag = true 关掉了 AppKit 自带的标题栏拖动，
+        //   所以自己实现：按下后鼠标移动 → window.start_window_move()。
         h_flex()
             .id("title-bar")
             .items_center()
@@ -494,14 +519,39 @@ impl AppView {
                     // 取消「双击标题栏全屏/最大化」：第二次按下（click_count>=2）直接吞掉，
                     // 不再落进 DefWindowProc 的默认行为；单击（click_count==1）照常透传，
                     // 系统照旧进入拖拽模态循环（窗口拖动不受影响）。
-                    .on_mouse_down(MouseButton::Left, |event, _window, cx| {
+                    .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
                         if event.click_count >= 2 {
                             cx.stop_propagation();
+                            drag_down.set(false);
+                        } else if is_macos {
+                            drag_down.set(true);
                         }
+                    })
+                    // macOS 标题栏拖动：按下后鼠标一动就交给系统进入拖动会话
+                    .when(is_macos, |el| {
+                        el.on_mouse_move(move |event, window, cx| {
+                            if event.pressed_button != Some(MouseButton::Left) {
+                                drag_move.set(false);
+                                return;
+                            }
+                            if drag_move.replace(false) {
+                                cx.stop_active_drag(window);
+                                window.start_window_move();
+                            }
+                        })
+                        .on_mouse_up(MouseButton::Left, move |_event, _window, _cx| {
+                            drag_up.set(false);
+                        })
+                        .on_mouse_down_out(move |_event, _window, _cx| {
+                            drag_out.set(false);
+                        })
                     })
                     .items_center()
                     .gap(px(9.))
-                    .px(px(14.)).py(px(9.))
+                    // macOS 左侧留给原生交通灯；其它平台与右侧按钮对称 14px
+                    .when(is_macos, |el| el.pl(px(MAC_TITLE_BAR_LEFT_PAD)))
+                    .when(!is_macos, |el| el.px(px(14.)))
+                    .py(px(9.))
                     .flex_1()
                     .min_w_0()
                     .child(
@@ -532,24 +582,27 @@ impl AppView {
                     ),
             )
             // 窗口控制：最小化 + 关闭（无最大化）
-            .child(
-                h_flex().items_center().h_full().flex_shrink_0()
-                    .child(
-                        window_control_button("wc-min", "—", false)
-                            .window_control_area(WindowControlArea::Min)
-                            .on_click(|_, window, _cx| window.minimize_window()),
-                    )
-                    .child(
-                        window_control_button("wc-close", "✕", true)
-                            .window_control_area(WindowControlArea::Close)
-                            // 关闭 → 弹框二选一：后台运行（托盘）/ 退出程序
-                            .on_click(move |_, window, cx| {
-                                let _ = weak.update(cx, |_v, cx| {
-                                    show_close_prompt(window, cx);
-                                });
-                            }),
-                    ),
-            )
+            // macOS 用左上角原生交通灯，不再重复画右侧按钮
+            .when(!is_macos, |el| {
+                el.child(
+                    h_flex().items_center().h_full().flex_shrink_0()
+                        .child(
+                            window_control_button("wc-min", "—", false)
+                                .window_control_area(WindowControlArea::Min)
+                                .on_click(|_, window, _cx| window.minimize_window()),
+                        )
+                        .child(
+                            window_control_button("wc-close", "✕", true)
+                                .window_control_area(WindowControlArea::Close)
+                                // 关闭 → 弹框二选一：后台运行（托盘）/ 退出程序
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak.update(cx, |_v, cx| {
+                                        show_close_prompt(window, cx);
+                                    });
+                                }),
+                        ),
+                )
+            })
     }
     pub(crate) fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cur = self.page;

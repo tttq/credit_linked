@@ -25,3 +25,6 @@ Thumbs.db
 
 # rust
 *.pdb
+
+# packaging output
+/dist/

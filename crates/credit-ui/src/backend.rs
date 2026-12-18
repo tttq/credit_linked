@@ -141,24 +141,53 @@ pub async fn check_update() -> Result<serde_json::Value, String> {
         }
         less
     };
-    // 找 Windows x64 安装包 asset（nsis setup.exe）
+    // 按当前平台挑选安装包 asset：
+    //   Windows → NSIS setup.exe；macOS → 对应架构 .dmg；Linux → .deb（回退便携 tar.gz）
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH; // x86_64 / aarch64
     let mut asset_url = String::new();
     let mut asset_name = String::new();
+    let matches_platform = |name: &str| -> bool {
+        let lower = name.to_lowercase();
+        match os {
+            "windows" => {
+                (lower.contains("x64") || lower.contains("x86_64"))
+                    && (lower.ends_with(".exe") || lower.ends_with(".msi"))
+                    && lower.contains("setup")
+            }
+            "macos" => {
+                lower.ends_with(".dmg")
+                    && if arch == "aarch64" {
+                        lower.contains("arm64") || lower.contains("aarch64")
+                    } else {
+                        lower.contains("x64") || lower.contains("x86_64")
+                    }
+            }
+            _ => lower.ends_with(".deb"),
+        }
+    };
     if let Some(assets) = v.get("assets").and_then(|a| a.as_array()) {
         for a in assets {
             let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let url = a.get("browser_download_url").and_then(|u| u.as_str()).unwrap_or("");
-            if (name.contains("x64") || name.contains("x86_64")) && (name.ends_with(".exe") || name.ends_with(".msi")) && name.contains("setup") {
+            if matches_platform(name) {
                 asset_url = url.to_string();
                 asset_name = name.to_string();
                 break;
             }
         }
+        // 回退：旧版本 Release 只有裸 exe / 未精确匹配架构时
         if asset_url.is_empty() {
             for a in assets {
                 let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 let url = a.get("browser_download_url").and_then(|u| u.as_str()).unwrap_or("");
-                if name.ends_with(".exe") && (name.contains("x64") || name.contains("x86_64")) {
+                let lower = name.to_lowercase();
+                let fallback = match os {
+                    "windows" => lower.ends_with(".exe") && (lower.contains("x64") || lower.contains("x86_64")),
+                    "macos" => lower.ends_with(".dmg"),
+                    _ => lower.ends_with(".tar.gz") && lower.contains("linux"),
+                };
+                if fallback {
                     asset_url = url.to_string();
                     asset_name = name.to_string();
                     break;
@@ -209,11 +238,13 @@ pub async fn download_update(url: String, on_progress: Option<ProgressCallback>)
     Ok(serde_json::json!({ "ok": true, "file": path_str, "bytes": downloaded }))
 }
 
-/// 重启并安装：退出应用 + 启动安装包（NSIS /S 静默）
+/// 重启并安装：Windows 启动 NSIS 安装包（/S 静默）；
+/// macOS 打开 DMG/PKG（挂载后拖入 Applications / 进入安装向导）；Linux 交给 xdg-open。
 pub async fn install_update(file: String) -> Result<serde_json::Value, String> {
     if !std::path::Path::new(&file).exists() {
         return Err("安装包不存在".into());
     }
+
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -225,16 +256,25 @@ pub async fn install_update(file: String) -> Result<serde_json::Value, String> {
             .args(["/C", &script])
             .creation_flags(0x08000000) // CREATE_NO_WINDOW
             .spawn();
-    }
-    #[cfg(not(windows))]
-    let _ = &file;
-    #[cfg(windows)]
-    {
         if let Some(p) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
             let _ = std::fs::remove_file(p.join("credit-tauri.update-pending"));
         }
+        std::process::exit(0);
     }
-    std::process::exit(0);
+
+    // 非 Windows：打开安装包，让系统安装器接管（DMG 挂载 / PKG 向导 / deb 包管理器）
+    #[cfg(not(windows))]
+    {
+        #[cfg(target_os = "macos")]
+        let opener = "open";
+        #[cfg(target_os = "linux")]
+        let opener = "xdg-open";
+        std::process::Command::new(opener)
+            .arg(&file)
+            .spawn()
+            .map_err(|e| format!("打开安装包失败: {e}"))?;
+    }
+
     #[allow(unreachable_code)]
     Ok(serde_json::json!({ "ok": true }))
 }

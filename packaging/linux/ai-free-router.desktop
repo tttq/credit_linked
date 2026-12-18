@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=AI Free Router
+Comment=Multi-platform AI credit manager and OpenAI-compatible account router
+Comment[zh_CN]=多平台 AI 积分管理、签到与账号路由
+Exec=credit-ui %U
+Icon=ai-free-router
+Terminal=false
+Categories=Development;Utility;
+StartupNotify=true
+StartupWMClass=credit-ui

@@ -19,23 +19,69 @@ mod theme;
 mod tray;
 
 fn main() {
-    // panic 日志（崩溃排查，对齐原版）：带 backtrace，写文件 + stderr
+    install_panic_hook();
+
+    // macOS：AppKit 的 NSApplication/事件循环**必须**在主线程创建。
+    // 旧实现把整个 UI 循环丢进子线程（为 Windows 的大栈准备），
+    // 在 macOS 上会立刻 panic："Mac platform not created on main thread"，
+    // 表现为双击应用无反应/闪退——这是打包后无法运行的根因。
+    // 主线程栈大小改用链接参数提升（见 crates/credit-ui/build.rs 的 -Wl,-stack_size）。
+    #[cfg(target_os = "macos")]
+    run_app();
+
+    // Windows：允许非主线程拥有窗口；gpui 的递归布局在默认 1MB 栈上会溢出，
+    // 用 64MB 栈的专用线程跑整个 UI 循环。
+    // Linux：X11/Wayland 同样支持在子线程建窗，保持同一策略。
+    #[cfg(not(target_os = "macos"))]
+    {
+        let ui = std::thread::Builder::new()
+            .name("credit-ui-main".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(run_app)
+            .expect("failed to spawn UI thread");
+        let _ = ui.join();
+    }
+}
+
+/// panic 日志（崩溃排查）：带 backtrace，同时写 stderr。
+///
+/// 主日志必须落在**用户可写目录**：从 Finder 启动时 cwd 是 `/`，
+/// 旧实现写工作目录 + `C:/temp`，macOS/Linux 上全部静默失败，崩溃无迹可查。
+fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let bt = format!("{:?}", backtrace::Backtrace::new());
         let log = format!("[PANIC] {info}\ncontext: credit-ui gpui_kit\nbacktrace:\n{bt}");
-        let _ = std::fs::write("credit-ui-panic.log", &log);
         eprintln!("{log}");
+        let _ = std::fs::write(panic_log_path(), &log);
+        // 兼容旧路径：工作目录（从终端启动时可用）
+        let _ = std::fs::write("credit-ui-panic.log", &log);
+        #[cfg(windows)]
         let _ = std::fs::write("C:/temp/credit-ui-panic.log", &log);
     }));
+}
 
-    // gpui 的 render/layout 是递归的；路由页等复杂页面在默认 1MB 栈上会溢出。
-    // 用 64MB 栈的专用线程运行整个 UI 消息循环（Windows 允许非主线程拥有窗口）。
-    let ui = std::thread::Builder::new()
-        .name("credit-ui-main".into())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(run_app)
-        .expect("failed to spawn UI thread");
-    let _ = ui.join();
+/// 当前平台的 panic 日志路径（目录不存在时自动创建）
+fn panic_log_path() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    let dir = if cfg!(windows) {
+        std::env::temp_dir()
+    } else if cfg!(target_os = "macos") {
+        // ~/Library/Logs/credit-ui-panic.log
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Library").join("Logs"))
+            .unwrap_or_else(std::env::temp_dir)
+    } else {
+        // $XDG_STATE_HOME/credit-ui-panic.log，缺省 ~/.local/state
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join(".local").join("state"))
+                    .unwrap_or_else(std::env::temp_dir)
+            })
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("credit-ui-panic.log")
 }
 
 fn run_app() {
@@ -63,13 +109,28 @@ fn run_app() {
             backend::spawn_auto_tick();
 
             // 窗口尺寸：560×680，最小 360×420，居中
+            // 标题栏选项：macOS 上使用原生交通灯（左上角 红/黄/绿），
+            // 12px 按钮放在 42px 高的自绘标题栏里垂直居中（y = (42-12)/2 = 15）；
+            // Windows / Linux 保持默认，自绘的最小化/关闭按钮在右侧。
+            let titlebar = {
+                let tb = gpui_kit::component::TitleBar::title_bar_options();
+                #[cfg(target_os = "macos")]
+                let tb = gpui_kit::TitlebarOptions {
+                    traffic_light_position: Some(gpui_kit::point(
+                        gpui_kit::px(9.0),
+                        gpui_kit::px(app::MAC_TRAFFIC_LIGHT_Y),
+                    )),
+                    ..tb
+                };
+                tb
+            };
             let opts = gpui_kit::WindowOptions {
                 window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::centered(
                     None,
                     gpui_kit::size(gpui_kit::px(560.), gpui_kit::px(680.)),
                     cx,
                 ))),
-                titlebar: Some(gpui_kit::component::TitleBar::title_bar_options()),
+                titlebar: Some(titlebar),
                 app_owns_titlebar_drag: true,
                 window_min_size: Some(gpui_kit::size(gpui_kit::px(360.), gpui_kit::px(420.))),
                 ..Default::default()
@@ -86,6 +147,10 @@ fn run_app() {
                 gpui_kit::AppContext::new(cx, |cx| app::AppView::new(window, cx))
             })
             .expect("failed to open main window");
+
+            // 启动即激活到前台：macOS 从 Finder/终端拉起时默认不抢焦点，
+            // 不激活的话窗口会停在其它应用后面，看起来像"没启动"。
+            cx.activate(true);
         });
 }
 

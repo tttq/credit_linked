@@ -45,6 +45,17 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/app.ico");
     println!("cargo:rerun-if-changed=build.rs");
 
+    // macOS：主线程栈提升到 64MB。
+    // gpui 的布局/渲染是递归的，路由页等复杂页面在默认栈上会溢出；macOS 的
+    // NSApplication 又必须占主线程（见 src/main.rs），只能用链接参数调主线程栈。
+    // 注意必须用 `rustc-link-arg` 只作用于本 crate 的可执行文件：
+    // 写进 .cargo/config 的 rustflags 会连带 proc-macro / 构建脚本的 dylib 链接，
+    // 而 ld 明确报错 "-stack_size option can only be used when linking a main executable"。
+    #[cfg(target_os = "macos")]
+    {
+        println!("cargo:rustc-link-arg=-Wl,-stack_size,0x4000000");
+    }
+
     #[cfg(windows)]
     {
         if let Some(rc) = find_rc() {

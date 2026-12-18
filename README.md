@@ -2,9 +2,11 @@
 
 多平台 AI 编程工具**积分管理 + 账号路由**桌面应用。
 
-Rust 原生 GUI（`gpui_kit` 0.10）,界面、业务、网关全部在同一进程内，启动无控制台黑框、exe 自带图标。
+Rust 原生 GUI（`gpui_kit` 0.10），界面、业务、网关全部在同一进程内，Windows 上启动无控制台黑框、exe 自带图标。
 
 支持平台：**Trae / WorkBuddy / MiniMax / Qoder / ZCode / 华为云码道**。
+
+支持系统：**Windows 10/11 x64 · macOS 11+（Intel / Apple Silicon）· Linux x64（X11 / Wayland）**。
 
 ---
 
@@ -12,9 +14,10 @@ Rust 原生 GUI（`gpui_kit` 0.10）,界面、业务、网关全部在同一进�
 
 | 项 | 说明 |
 |---|---|
-| 系统 | Windows 10 / 11 x64 |
-| Rust | stable ≥ **1.92**（MSVC 工具链：`rustup default stable-x86_64-pc-windows-msvc`） |
-| Windows SDK | 构建时用 `rc.exe` 把图标编进 exe；找不到只告警、不影响编译 |
+| Rust | stable ≥ **1.92**（Windows 用 MSVC 工具链：`rustup default stable-x86_64-pc-windows-msvc`） |
+| Windows | 构建时用 `rc.exe` 把图标编进 exe；找不到只告警、不影响编译 |
+| macOS | Xcode Command Line Tools（`xcode-select --install`）；打包 DMG/PKG 需要 `sips / iconutil / codesign / hdiutil / pkgbuild` |
+| Linux | `libxkbcommon-dev libwayland-dev libfontconfig1-dev libfreetype-dev libx11-dev libxcb1-dev libgl1-mesa-dev libegl1-mesa-dev libvulkan-dev`（Debian/Ubuntu 包名） |
 
 ---
 
@@ -27,18 +30,19 @@ cargo build
 # 2) 启动桌面应用（开发模式，最常用）
 cargo run -p credit-ui
 
-# 3) 发布版（推荐日常使用）
+# 3) 发布版
 cargo build --release -p credit-ui
-.\target\release\credit-ui.exe
 ```
 
 产物路径：
 
-- 开发版：`target\debug\credit-ui.exe`
-- 发布版：`target\release\credit-ui.exe`
+| 系统 | 开发版 | 发布版 |
+|---|---|---|
+| Windows | `target\debug\credit-ui.exe` | `target\release\credit-ui.exe` |
+| macOS / Linux | `target/debug/credit-ui` | `target/release/credit-ui` |
 
-> 直接双击 exe 也可以运行（工作目录建议设为仓库根目录，便于写日志）。
-> 程序是纯 GUI（`#![windows_subsystem = "windows"]`），**不会弹控制台窗口**。
+> Windows 下是纯 GUI（`#![windows_subsystem = "windows"]`），**不会弹控制台窗口**。
+> macOS 的 NSApplication 必须运行在主线程（入口已按平台区分），主线程栈通过链接参数提升到 64MB。
 
 ### 只编译检查（改代码后快速验证）
 
@@ -46,6 +50,56 @@ cargo build --release -p credit-ui
 cargo check -p credit-ui          # 只检查 UI
 cargo check                       # 检查整个工作区
 ```
+
+---
+
+## 打包安装程序
+
+各平台产物都是**安装程序**（不是裸二进制），由 `packaging/` 下的脚本生成；CI 在推送 `v*` tag 时自动打包并发 Release（见 `.github/workflows/release.yml`）。
+
+### macOS（DMG + PKG）
+
+```bash
+cargo build --release -p credit-ui
+bash packaging/macos/package.sh            # 版本号默认取 Cargo.toml
+```
+
+产物（`dist/`）：
+
+- `AI-Free-Router-<版本>-macos-<arm64|x64>.dmg` —— 拖入 Applications 安装
+- `AI-Free-Router-<版本>-macos-<arm64|x64>.pkg` —— 双击安装到 `/Applications`
+
+说明：
+
+- `.app` 内含 `Info.plist` 与 `AppIcon.icns`（由 `assets/app.ico` 转换）；
+- 无 Developer ID 证书时使用 **ad-hoc 签名**。从网络下载后首次启动若提示“无法验证开发者”，右键 →「打开」，或执行
+  `xattr -dr com.apple.quarantine "/Applications/AI Free Router.app"`。
+
+### Windows（NSIS 安装程序）
+
+```powershell
+cargo build --release -p credit-ui
+makensis /DVERSION=0.1.2 /DSRCDIR=target\release `
+         /DOUTFILE=AI-Free-Router-0.1.2-windows-x64-setup.exe `
+         packaging\windows\installer.nsi
+```
+
+产物：`AI-Free-Router-<版本>-windows-x64-setup.exe` —— 桌面/开始菜单快捷方式、控制面板卸载项，支持 `/S` 静默安装（应用内自动更新即调用该参数）。
+
+CI 中若没有 NSIS，会先执行 `choco install nsis -y`。
+
+### Linux（DEB + RPM）
+
+```bash
+cargo build --release -p credit-ui
+bash packaging/linux/package.sh            # 需要 dpkg-deb；生成 rpm 需要 rpmbuild
+```
+
+产物（`dist/`）：
+
+- `ai-free-router_<版本>_amd64.deb`
+- `ai-free-router-<版本>-1.x86_64.rpm`
+- `AI-Free-Router-<版本>-linux-x64-portable.tar.gz`
 
 ---
 
@@ -73,8 +127,8 @@ cargo run -p credit-cli -- selftest                  # 加密协议自检
 
 | 内容 | 路径 |
 |---|---|
-| 数据库（账号/历史/设置） | `%APPDATA%\credit-rs\credit.sqlite` |
-| 崩溃日志 | 程序工作目录 `credit-ui-panic.log`，同时写 `C:\temp\credit-ui-panic.log` |
+| 数据库（账号/历史/设置） | Windows `%APPDATA%\credit-rs\credit.sqlite`；macOS `~/Library/Application Support/credit-rs/credit.sqlite`；Linux `~/.local/share/credit-rs/credit.sqlite` |
+| 崩溃日志 | Windows `%TEMP%\credit-ui-panic.log`；macOS `~/Library/Logs/credit-ui-panic.log`；Linux `$XDG_STATE_HOME/credit-ui-panic.log`（默认 `~/.local/state`）；同时尝试写程序工作目录 |
 | 安装包默认下载目录 | `%TEMP%\credit-rs-downloads`（可在「设置 → 工具安装」修改） |
 
 ---
@@ -84,16 +138,21 @@ cargo run -p credit-cli -- selftest                  # 加密协议自检
 ```
 credit-rs/
 ├── Cargo.toml                 # workspace（4 个成员）
+├── packaging/                 # 安装程序打包
+│   ├── macos/                 # .app / .dmg / .pkg（Info.plist、icns、签名）
+│   ├── windows/               # NSIS 安装脚本（installer.nsi）
+│   ├── linux/                 # .deb / .rpm / portable
+│   └── icons/                 # Linux 图标（png）
 ├── crates/
 │   ├── credit-core/           # 平台适配器、签到/额度、加密、数据库（核心业务）
 │   │   └── src/adapters/      # trae / workbuddy / minimax / qoder / zcode / codearts
 │   ├── credit-gateway/        # OpenAI 兼容网关（axum）：/v1/models、/v1/chat/completions
 │   ├── credit-cli/            # 命令行工具
 │   └── credit-ui/             # gpui 桌面端
-│       ├── build.rs           # 把 assets/app.ico 编进 exe
+│       ├── build.rs           # Windows 图标资源；macOS 主线程栈链接参数
 │       ├── assets/platforms/  # 平台图标（rust-embed 嵌入）
 │       └── src/
-│           ├── main.rs        # 入口：64MB 栈 UI 线程、主题恢复、窗口 560×680
+│           ├── main.rs        # 入口：按平台区分主线程策略、主题恢复、窗口 560×680
 │           ├── backend.rs     # 业务命令层（全部经全局 tokio runtime 派发）
 │           ├── platform.rs    # 平台元数据 + 图标
 │           ├── theme.rs       # 亮/暗双主题色板、跟随系统

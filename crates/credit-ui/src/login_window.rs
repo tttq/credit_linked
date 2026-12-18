@@ -14,22 +14,73 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-/// 各浏览器候选路径（按优先级）
+/// 各浏览器候选路径（按优先级，分平台）
 fn browser_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
-    let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    // Chrome 优先（兼容性最好），其次 Edge（Windows 自带，几乎必有）
-    for p in [
-        format!(r"{pf}\Google\Chrome\Application\chrome.exe"),
-        format!(r"{pf86}\Google\Chrome\Application\chrome.exe"),
-        format!(r"{local}\Google\Chrome\Application\chrome.exe"),
-        format!(r"{pf86}\Microsoft\Edge\Application\msedge.exe"),
-        format!(r"{pf}\Microsoft\Edge\Application\msedge.exe"),
-    ] {
-        out.push(PathBuf::from(p));
+
+    #[cfg(windows)]
+    {
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+        let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        // Chrome 优先（兼容性最好），其次 Edge（Windows 自带，几乎必有）
+        for p in [
+            format!(r"{pf}\Google\Chrome\Application\chrome.exe"),
+            format!(r"{pf86}\Google\Chrome\Application\chrome.exe"),
+            format!(r"{local}\Google\Chrome\Application\chrome.exe"),
+            format!(r"{pf86}\Microsoft\Edge\Application\msedge.exe"),
+            format!(r"{pf}\Microsoft\Edge\Application\msedge.exe"),
+        ] {
+            out.push(PathBuf::from(p));
+        }
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        for p in [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ] {
+            out.push(PathBuf::from(p));
+        }
+        // 用户级 ~/Applications 安装
+        if let Some(home) = std::env::var_os("HOME") {
+            for rel in [
+                "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            ] {
+                out.push(PathBuf::from(&home).join(rel));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // 常见安装路径 + PATH 扫描（chromium 可能是 snap 包装器）
+        for p in [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/microsoft-edge",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/snap/bin/chromium",
+        ] {
+            out.push(PathBuf::from(p));
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                for name in ["google-chrome", "microsoft-edge", "chromium", "chromium-browser"] {
+                    let p = dir.join(name);
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+
     out
 }
 
@@ -82,10 +133,19 @@ pub fn close_login_window() {
         g.take()
     };
     let Some(w) = win else { return };
-    // Chrome/Edge 主进程退出会带走窗口；kill 树更稳（taskkill /T）
+    // Chrome/Edge 主进程退出会带走窗口；按平台终止进程树
+    #[cfg(windows)]
     let _ = credit_core::proc_util::hide_console(std::process::Command::new("taskkill"))
         .args(["/PID", &w.pid.to_string(), "/T", "/F"])
         .status();
+    #[cfg(not(windows))]
+    {
+        let pid = w.pid.to_string();
+        // 先温和终止子进程与主进程，再补一刀 KILL
+        let _ = std::process::Command::new("pkill").args(["-TERM", "-P", &pid]).status();
+        let _ = std::process::Command::new("kill").args(["-TERM", &pid]).status();
+        let _ = std::process::Command::new("kill").args(["-KILL", &pid]).status();
+    }
     // 等待文件句柄释放后清理临时 profile
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(600));
