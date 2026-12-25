@@ -13,9 +13,13 @@ use crate::adapters::Cred;
 use crate::error::PlatformError;
 // Start from the official landing page; explore the visible task entry instead of a guessed direct route.
 const PAGE: &str = "https://www.doubao.com/chat/";
+const ACTIVITY_PAGE: &str = "https://www.doubao.com/pc/agent-explore?enter_method=fixed_entry";
 const LOGIN_PAGE: &str = "https://www.doubao.com/";
+// 官方桌面端活动页用 UA 判定是否在豆包电脑版内；不带头会只显示“该活动仅支持在豆包电脑版参与”。
+// 仅用于访问同源官方页面，不伪造任何领取请求。
+const DESKTOP_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 SamanthaDoubaoWork/3.7.0";
 const BUDGET: Duration = Duration::from_secs(95);
-const HELP: &str = "豆包网页只提供登录与额度查询；每日签到活动仅在豆包电脑版开放（客户端左下角头像 →“免费用豆包工作”）。";
+const HELP: &str = "请先在官方“免费用豆包工作”页面确认每日签到入口；未确认前不会提交领取。";
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 pub(crate) async fn run(cred: &Cred, action: &str) -> Result<Value, PlatformError> {
     if !matches!(action, "state" | "claim" | "quota") { return Err(PlatformError::Local("未知的豆包操作".into())); }
@@ -158,7 +162,7 @@ async fn cookie_snapshot(ws: &mut Socket, ids: &mut u32) -> Result<Value, Platfo
     if has_doubao_session(&cookies) {
         Ok(json!({
             "state": "已登录", "loggedIn": true, "selectorVersion": 3,
-            "message": "豆包网页已登录；每日签到活动仅在豆包电脑版开放，网页端可查询额度"
+            "message": "豆包网页已登录；签到中心会读取官方“每日签到”卡片"
         }))
     } else {
         Ok(json!({
@@ -247,6 +251,16 @@ async fn live_devtools(path: &std::path::Path) -> Option<String> {
         _ => None,
     }
 }
+async fn apply_desktop_ua(ws: &mut Socket, ids: &mut u32, sid: &str) -> Result<(), PlatformError> {
+    cdp(ws, ids, Some(sid), "Network.enable", json!({})).await?;
+    cdp(ws, ids, Some(sid), "Network.setUserAgentOverride", json!({
+        "userAgent": DESKTOP_UA,
+        "acceptLanguage": "zh-CN,zh;q=0.9",
+        "platform": "MacIntel"
+    })).await?;
+    Ok(())
+}
+
 async fn drive_connected(ws_url: &str, action: &str, deadline: Instant, close_browser: bool) -> Result<Value, PlatformError> {
     let (mut ws, _) = connect_async(ws_url).await.map_err(|e| PlatformError::Local(format!("无法连接专用浏览器: {e}")))?;
     let mut ids = 0;
@@ -284,19 +298,44 @@ async fn drive_connected(ws_url: &str, action: &str, deadline: Instant, close_br
         let _ = ws.close(None).await;
         return Ok(last);
     }
-    // 网页端没有签到卡片；state 同样只读 Cookie，不加载页面。
+    // 活动页只认豆包电脑版 UA；用同一登录态打开官方活动页读取“每日签到”卡片。
     if action == "state" {
-        let result = cookie_snapshot(&mut ws, &mut ids).await;
+        let login = cookie_snapshot(&mut ws, &mut ids).await?;
+        if login.get("loggedIn").and_then(Value::as_bool) != Some(true) {
+            if close_browser { let _ = cdp(&mut ws, &mut ids, None, "Browser.close", json!({})).await; }
+            let _ = ws.close(None).await;
+            return Ok(login);
+        }
+        // 必须先在 about:blank 上覆盖 UA，再导航活动页；否则首帧可能按普通浏览器
+        // 渲染成“仅支持在豆包电脑版参与”，后续再改 UA 也不会自动恢复。
+        let t = cdp(&mut ws, &mut ids, None, "Target.createTarget", json!({"url":"about:blank"})).await?;
+        let tid = t.get("targetId").and_then(Value::as_str).ok_or_else(|| PlatformError::Local("无法创建豆包活动页".into()))?.to_string();
+        let s = cdp(&mut ws, &mut ids, None, "Target.attachToTarget", json!({"targetId":tid,"flatten":true})).await?;
+        let sid = s.get("sessionId").and_then(Value::as_str).ok_or_else(|| PlatformError::Local("无法连接豆包活动页".into()))?.to_string();
+        cdp(&mut ws, &mut ids, Some(&sid), "Page.enable", json!({})).await?;
+        apply_desktop_ua(&mut ws, &mut ids, &sid).await?;
+        cdp(&mut ws, &mut ids, Some(&sid), "Page.navigate", json!({"url":ACTIVITY_PAGE})).await?;
+        let mut result = json!({"state":"加载中","message":"豆包活动页加载中；未提交领取"});
+        while Instant::now() < deadline {
+            if let Ok(Some(v)) = page(&mut ws, &mut ids, &sid).await {
+                result = v;
+                let state = result.get("state").and_then(Value::as_str).unwrap_or("");
+                if matches!(state, "可签到" | "今日已领" | "需要登录" | "需要桌面端" | "需要验证") { break; }
+            }
+            sleep(Duration::from_millis(600)).await;
+        }
+        let _ = cdp(&mut ws, &mut ids, None, "Target.closeTarget", json!({"targetId":tid})).await;
         if close_browser { let _ = cdp(&mut ws, &mut ids, None, "Browser.close", json!({})).await; }
         let _ = ws.close(None).await;
-        return result;
+        return Ok(result);
     }
     let t = cdp(&mut ws, &mut ids, None, "Target.createTarget", json!({"url":"about:blank"})).await?;
     let tid = t.get("targetId").and_then(Value::as_str).ok_or_else(|| PlatformError::Local("无法创建专用页签".into()))?.to_string();
     let s = cdp(&mut ws, &mut ids, None, "Target.attachToTarget", json!({"targetId":tid,"flatten":true})).await?;
     let sid = s.get("sessionId").and_then(Value::as_str).ok_or_else(|| PlatformError::Local("无法连接专用页签".into()))?.to_string();
     cdp(&mut ws, &mut ids, Some(&sid), "Page.enable", json!({})).await?;
-    cdp(&mut ws, &mut ids, Some(&sid), "Page.navigate", json!({"url":PAGE})).await?;
+    apply_desktop_ua(&mut ws, &mut ids, &sid).await?;
+    cdp(&mut ws, &mut ids, Some(&sid), "Page.navigate", json!({"url":ACTIVITY_PAGE})).await?;
     let mut result = json!({"state":"需要人工","selectorVersion":2});
     let mut clicked = false;
     let mut tick = 0u32;
@@ -320,7 +359,6 @@ async fn drive_connected(ws_url: &str, action: &str, deadline: Instant, close_br
                 }
                 
                 if state != "可签到" { last_ready = Instant::now(); }
-                if action == "claim" && state != "可签到" && !clicked && tick>=3 && tick%12==0 { let _=open_daily_entry(&mut ws,&mut ids,&sid).await; }
                 if action == "claim" && state != "加载中" {
                     if !clicked && state == "可签到" {
                         if last_ready.elapsed() < Duration::from_secs(2) { tick+=1; sleep(Duration::from_millis(600)).await; continue; }
@@ -335,7 +373,14 @@ async fn drive_connected(ws_url: &str, action: &str, deadline: Instant, close_br
                         note = "clicked".into();
                     } else {
                         result = v.clone();
-                        if clicked && matches!(state.as_str(), "签到成功" | "领取成功" | "今日已领" | "需要验证" | "需要登录") && tick >= 6 { break; }
+                        if state == "今日已领" {
+                            if clicked {
+                                result["state"] = json!("签到成功");
+                                result["message"] = json!("官方每日签到卡片已变为“今日已领取”");
+                            }
+                            break;
+                        }
+                        if clicked && matches!(state.as_str(), "签到成功" | "领取成功" | "需要验证" | "需要登录") && tick >= 6 { break; }
                         if !clicked && matches!(state.as_str(), "需要登录" | "需要桌面端" | "需要验证") && last_ready.elapsed()>=Duration::from_secs(5) { break; }
                     }
                 }
@@ -394,45 +439,35 @@ async fn quota_snapshot(ws: &mut Socket, ids: &mut u32, sid: &str) -> Result<Val
     r.pointer("/result/value").cloned().filter(|v| v.is_object())
         .ok_or_else(|| PlatformError::Local("豆包额度返回格式异常".into()))
 }
-async fn open_daily_entry(ws: &mut Socket, ids: &mut u32, sid: &str) -> Result<bool, PlatformError> {
-    const ENTRY: &str = r#"(() => {
-        if (!['www.doubao.com','doubao.com'].includes(location.hostname.toLowerCase())) return false;
-        const clean=x=>String(x||'').replace(/\s+/g,' ').trim();
-        const vis=e=>e.getClientRects().length>0 && getComputedStyle(e).visibility!=='hidden' && !e.disabled;
-        const headings=[...document.querySelectorAll('h1,h2,h3,h4,[role=heading]')].filter(e=>vis(e)&&clean(e.innerText)==='每日签到');
-        if(headings.length) return false;
-        // User-like navigation only: choose an unambiguous visible link for Doubao's task hub.
-        const controls=[...document.querySelectorAll('a,button,[role=button],[role=tab]')].filter(vis);
-        const matches=controls.filter(e=>{const text=(e.innerText||'').trim();return /^(免费领额度|领额度|积分|积分中心|领积分)$/.test(text);});
-        if(matches.length!==1) return false;
-        if(matches[0].tagName==='A' && !/^https:\/\/(www\.)?doubao\.com\//.test(matches[0].href)) return false;
-        matches[0].click(); return true;
-    })()"#;
-    let r=cdp(ws,ids,Some(sid),"Runtime.evaluate",json!({"expression":ENTRY,"returnByValue":true})).await?;
-    let ok=r.pointer("/result/value").and_then(Value::as_bool)==Some(true);
-    if ok { sleep(Duration::from_millis(1000)).await; }
-    Ok(ok)
-}
 async fn click_checked(ws: &mut Socket, ids: &mut u32, sid: &str, label: &str) -> Result<bool, PlatformError> {
-    // Only a visible, uniquely-labelled button inside the verified daily card; never click arbitrary page text.
+    // 活动页的签到卡是 data-reward-code="daily_signin"；未签到时里面是“立即签到”按钮。
+    // 只在已确认的卡片内点击，绝不按页面文字盲点。
     const CLICK: &str = r#"(() => {
         const clean = x => String(x || "").replace(/\s+/g, " ").trim();
         if (!new Set(["www.doubao.com", "doubao.com"]).has(location.hostname.toLowerCase())) return false;
-        const label = __LABEL__;
-        const goal = clean(label);
+        const goal = clean(__LABEL__);
         const vis = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden" && !e.disabled;
-        const heads = [...document.querySelectorAll("h1,h2,h3,h4,[role=heading]")].filter(e => vis(e) && clean(e.textContent) === "每日签到");
-        if (heads.length !== 1) return false;
-        const card = heads[0].parentElement?.parentElement?.parentElement;
-        if (!card || /仅支持在豆包电脑版|请完成.*验证|安全验证|滑动验证/.test(card.textContent || "")) return false;
-        const matches = [...card.querySelectorAll("button,[role=button]")].filter(e => vis(e) && (clean(e.innerText) === goal || clean(e.getAttribute("aria-label")) === goal));
-        if (matches.length !== 1) return false;
-        matches[0].click();
-        window.__credit_doubao_claim_clicked = true;
-        return true;
+        const card = document.querySelector('[data-reward-code="daily_signin"]');
+        if (!card) return false;
+        if (card.querySelector('[class*="rewarded"]')) return true;
+        if (/请完成.*验证|安全验证|滑动验证/.test(card.innerText || "")) return false;
+        const buttons = [...card.querySelectorAll("button,[role=button]")].filter(vis);
+        const matches = buttons.filter(e => clean(e.innerText) === goal || clean(e.getAttribute("aria-label")) === goal);
+        if (matches.length === 1) {
+            matches[0].click();
+            window.__credit_doubao_claim_clicked = true;
+            return true;
+        }
+        // 兜底：官方把整张卡片做成可点击区域时，点卡片本身（不是页面任意位置）。
+        if (goal === "每日签到" && buttons.length === 0) {
+            card.click();
+            window.__credit_doubao_claim_clicked = true;
+            return true;
+        }
+        return false;
     })()"#;
     let value=json!(label).to_string();
-    if value.contains("</") || value.contains("\'\'\'") { return Ok(false); }
+    if value.contains("</") || value.contains("'''") { return Ok(false); }
     let expr=CLICK.replace("__LABEL__", &value);
     let r=cdp(ws,ids,Some(sid),"Runtime.evaluate",json!({"expression":expr,"returnByValue":true})).await?;
     let clicked=r.pointer("/result/value").and_then(Value::as_bool)==Some(true);

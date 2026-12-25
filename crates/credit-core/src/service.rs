@@ -848,10 +848,16 @@ impl Service {
         if let Ok(qj) = serde_json::to_string(&q) {
             let _ = self.store.update_account_quota(provider, uid, &qj);
         }
-        // 能读到官方额度就说明网页会话有效：顺手把“请先登录”的残留状态纠正过来。
+        // 能读到额度说明豆包网页会话有效，但只在“登录失效/待处理”时纠正状态，
+        // 绝不能把刚签到的 success/already 覆盖成 no-activity。
         if provider == "doubao" {
-            let _ = self.store.set_account_status(provider, uid, "no-activity",
-                Some("豆包网页登录已确认；每日签到仅在豆包电脑版开放，网页端可查询额度"));
+            if let Ok(rows) = self.store.list_accounts_full() {
+                if let Some(row) = rows.iter().find(|r| r.provider == provider && r.uid == uid) {
+                    if matches!(row.status.as_str(), "" | "auth-expired" | "needs-action") {
+                        let _ = self.store.set_account_status(provider, uid, "ready", Some("豆包网页登录已确认"));
+                    }
+                }
+            }
         }
         Ok(q)
     }

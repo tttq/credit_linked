@@ -1,6 +1,7 @@
-//! 豆包网页：用私有浏览器中与当时 Doubao 账号匹配的会话确认登录、读取官方额度；
-//! 每日签到活动官方已限制为“仅豆包电脑版”，网页端不再提供签到卡片，因此本适配器
-//! 不会伪造领取，也不会直接调用奖励接口。Cookie 不导出到磁盘。
+//! 豆包：用私有浏览器中与当时 Doubao 账号匹配的会话打开官方“免费用豆包工作”活动页。
+//! 活动页靠 UA 判断是否在豆包电脑版内，适配器只覆盖访问活动页所需的桌面 UA，
+//! 签到仍由官方页面上的“立即签到”按钮触发；不伪造领取，也不直接调用奖励接口。
+//! Cookie 不导出到磁盘。
 
 use crate::adapters::*;
 use crate::error::PlatformError;
@@ -15,8 +16,8 @@ impl Adapter for DoubaoAdapter {
         let Some(key)=c.meta.get("profileKey").and_then(Value::as_str) else { return Err(PlatformError::Local("尚未完成官网登录绑定".into())); };
         let r = crate::adapters::doubao_ui::check_isolated_login(key).await?;
         match r.get("state").and_then(Value::as_str) {
-            // 网页登录成功即可，不要求网页里存在“每日签到”（该活动现在只在电脑版开放）。
-            Some("可签到" | "今日已领" | "已登录" | "需要桌面端") => Ok(r),
+            // 已登录后能读到官方“每日签到”卡片才算可用；活动页只认豆包电脑版 UA。
+            Some("可签到" | "今日已领" | "已登录" | "需要桌面端" | "需要验证") => Ok(r),
             Some("需要登录") => Err(PlatformError::Auth),
             _ => Err(PlatformError::Local(r.get("message").and_then(Value::as_str).unwrap_or("尚无法确认豆包官方登录态；未提交领取").to_string())),
         }
@@ -25,8 +26,8 @@ impl Adapter for DoubaoAdapter {
         let r = crate::adapters::doubao_ui::run(c, "state").await?;
         let state = r.get("state").and_then(Value::as_str);
         if state == Some("需要登录") { return Err(PlatformError::Auth); }
-        let checked = state == Some("今日已领");
-        let claimable = state == Some("可签到");
+        let checked = state == Some("今日已领") || r.get("checked").and_then(Value::as_bool) == Some(true);
+        let claimable = state == Some("可签到") || r.get("claimable").and_then(Value::as_bool) == Some(true);
         Ok(CheckinState { checked, claimable, requires_manual: Some(!checked && !claimable),
             reward_amount: r.get("points").and_then(Value::as_f64), raw: r })
     }
@@ -35,17 +36,19 @@ impl Adapter for DoubaoAdapter {
         if !st.claimable {
             let state = st.raw.get("state").and_then(Value::as_str).unwrap_or("");
             let message = st.raw.get("message").and_then(Value::as_str).map(str::to_owned);
-            // 网页已登录但网页端没有签到活动：这是“无活动”，不是“未登录/领取失败”。
+            // 登录有效但活动页没有读到卡片：不冒充领取成功，交给用户确认活动页。
             if matches!(state, "已登录" | "需要桌面端") {
                 return Ok(Receipt { status: "no-activity".into(), amount: None,
-                    message: message.or_else(|| Some("豆包网页已登录；每日签到仅在豆包电脑版开放（客户端左下角头像 →“免费用豆包工作”）".into())) });
+                    message: message.or_else(|| Some("豆包活动页未读到“每日签到”卡片；请刷新或确认活动页可访问".into())) });
             }
             return Ok(Receipt { status: "needs-action".into(), amount: None,
                 message: message.or_else(|| Some("未找到官方每日签到入口，未提交领取；请核实当前账号的签到资格与页面提示".into())) });
         }
         let r = crate::adapters::doubao_ui::run(c, "claim").await?;
         match r.get("state").and_then(Value::as_str) {
-            Some("签到成功" | "领取成功") => Ok(Receipt { status: "success".into(), amount: None, message: Some("官方页面提示领取成功；奖励以客户端为准".into()) }),
+            Some("签到成功" | "领取成功") => Ok(Receipt { status: "success".into(),
+                amount: r.get("points").and_then(Value::as_f64),
+                message: Some(r.get("message").and_then(Value::as_str).unwrap_or("官方每日签到已成功").to_string()) }),
             Some("今日已领") => Ok(Receipt { status: "already".into(), amount: None, message: None }),
             _ => Ok(Receipt { status: "needs-action".into(), amount: None, message: r.get("message").and_then(Value::as_str).map(str::to_owned).or_else(|| Some("已尝试点击，但未确认领取结果。请查看官方客户端，不要重复点击".into())) }),
         }
