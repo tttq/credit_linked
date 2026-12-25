@@ -1136,21 +1136,40 @@ pub async fn gateway_set_platform(platform: String) -> Result<serde_json::Value,
     Ok(serde_json::json!({ "ok": true, "current": platform, "label": p.display() }))
 }
 
+/// 当前通道真正可路由的账号。
+///
+/// 不能只按 provider 过滤：Trae 企业版和国内版共用 `trae` provider，但企业版只允许
+/// 带 enterpriseId/tobOnline 的凭据；CodeArts 的 IDE/桌面通道也共用同一平台枚举。
+/// 账号列表与切号校验都必须走 `Router::accounts_for`，否则会把「列表里能选、请求时
+/// 被拒」的个人号展示成企业版账号。
+fn routable_accounts(raw: &str) -> Result<Vec<credit_core::adapters::Cred>, String> {
+    let router = gw_router()?;
+    let platform = Platform::parse(raw).ok_or_else(|| format!("未知平台: {raw}"))?;
+    let mut creds = router.accounts_for(platform);
+    match raw {
+        "codearts" => creds.retain(|c| c.provider == "codearts"),
+        "codearts-desktop" => creds.retain(|c| c.provider == "codearts-desktop"),
+        _ => {}
+    }
+    Ok(creds)
+}
+
 pub async fn gateway_accounts() -> Result<serde_json::Value, String> {
     let router = gw_router()?;
     let raw = router.current_platform_raw();
     let provider = if raw == "codearts-desktop" { "codearts-desktop" } else { Platform::parse(&raw).unwrap().account_provider() };
     let s = svc()?;
     let full = s.store.list_accounts_full().unwrap_or_default();
-    let rows = s.store.list_accounts().map_err(|e| e.to_string())?;
     let chosen = s.store.get_setting("gw_account", "").unwrap_or_default();
     // 账号路由优先用本地签到账本：平台余额接口经常受限/返 Broken，而签到结果是本机
     // 真实发生过的奖励。按天去重，避免连点产生的多条 already 把额度算多份。
     let ledger = s.store.checkin_ledger(&credit_core::adapters::day_cn()).unwrap_or_default();
-    let accounts: Vec<serde_json::Value> = rows.into_iter()
-        .filter(|(prov, _, _, _, _)| prov == provider)
-        .map(|(prov, uid, name, _, _)| {
+    let accounts: Vec<serde_json::Value> = routable_accounts(&raw)?.into_iter()
+        .map(|cred| {
+            let prov = cred.provider;
+            let uid = cred.uid;
             let row = full.iter().find(|r| r.provider == prov && r.uid == uid);
+            let name = row.map(|r| r.name.clone()).unwrap_or(cred.name);
             let quota: Option<serde_json::Value> = row.and_then(|r| {
                 r.quota.as_ref().and_then(|q| serde_json::from_str(q).ok())
             });
@@ -1177,10 +1196,8 @@ pub async fn gateway_switch_account(account_ref: Option<String>) -> Result<serde
     let raw = router.current_platform_raw();
     let provider = if raw == "codearts-desktop" { "codearts-desktop".to_string() } else { Platform::parse(&raw).unwrap().account_provider().to_string() };
     let s = svc()?;
-    let rows = s.store.list_accounts().map_err(|e| e.to_string())?;
-    let valid: Vec<String> = rows.iter()
-        .filter(|(prov, _, _, _, _)| prov == &provider)
-        .map(|(prov, uid, _, _, _)| format!("{prov}:{uid}"))
+    let valid: Vec<String> = routable_accounts(&raw)?.iter()
+        .map(|c| format!("{}:{}", c.provider, c.uid))
         .collect();
     let chosen = account_ref.unwrap_or_default();
     if !chosen.is_empty() && !valid.contains(&chosen) {

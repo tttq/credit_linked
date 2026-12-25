@@ -75,6 +75,7 @@ pub fn icon_image(provider: &str) -> Option<gpui_kit::Image> {
 }
 
 /// 网关平台通道清单（对齐 GW_PLATFORMS；chat 标注是否有对话通道）
+/// 豆包不在其中：目前只有网页签到/额度适配器，没有可用的 chat 上游协议。
 pub const GW_PLATFORMS: &[(&str, &str, bool)] = &[
     ("workbuddy",        "gw_workbuddy",         true),
     ("workbuddy-intl",   "gw_workbuddy_intl",    true),
@@ -100,7 +101,10 @@ pub fn gw_chat(channel: &str) -> bool {
 pub fn gw_provider(channel: &str) -> String {
     match channel {
         "workbuddy-intl" => "workbuddy-intl".into(),
-        "trae" | "trae-enterprise" | "trae-global" => "trae".into(),
+        // 企业版与国内版共用 trae provider（靠凭据 meta 区分企业租户）
+        "trae" | "trae-enterprise" => "trae".into(),
+        // 国际版在 accounts 表里是独立 provider，不能映射成 trae
+        "trae-global" => "trae-intl".into(),
         _ => channel.to_string(),
     }
 }
