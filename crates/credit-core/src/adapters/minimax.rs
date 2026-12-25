@@ -267,11 +267,20 @@ fn numeric_device_id(value: &str) -> Option<String> {
 /// 服务端把 `device_id` 当 int64 解析：旧实现回退成 8 位十六进制串，
 /// `/commerce/get_membership_info` 会直接返回纯文本 400，前端只看到
 /// “expected value at line 1 column 1”。这里按 3.1.30 客户端抓到的真实
-/// 参数顺序生成，缺省值必须是数字 `0`（客户端同样发送 `device_id=0`）。
-fn desktop_url_and_yy(path: &str, body: &str, ms: i64, fixed_device: Option<&str>, user_id: &str) -> Result<(String, String), PlatformError> {
+/// 参数顺序生成；`device_id` 必须是 8 位数字（官方 tab_device_id），不能是 0。
+fn default_device_id(seed: &str) -> String {
+    // 官方桌面端的 tab_device_id 是 8 位数字（10000000..99999999），每个标签页随机生成。
+    // 不能用 0，也不能用十六进制串：签到面板会退化成 scene=4/Broken。
+    let digest = hex(&md5::compute(seed.as_bytes()).0);
+    let n = u64::from_str_radix(&digest[..12], 16).unwrap_or(0);
+    format!("{}", 10_000_000 + n % 90_000_000)
+}
+
+fn desktop_url_and_yy(path: &str, body: &str, ms: i64, fixed_device: Option<&str>, user_id: &str, seed: &str) -> Result<(String, String), PlatformError> {
     let device = fixed_device.and_then(numeric_device_id)
-        .or_else(|| crate::adapters::minimax_local::local_device_id().and_then(|d| numeric_device_id(&d)))
-        .unwrap_or_else(|| "0".to_string());
+        .filter(|d| d.len() == 8)
+        .or_else(|| crate::adapters::minimax_local::local_device_id().and_then(|d| numeric_device_id(&d)).filter(|d| d.len() == 8))
+        .unwrap_or_else(|| default_device_id(seed));
     let offset = timezone_offset_secs().ok_or_else(|| PlatformError::Local("无法确定本地时区偏移".into()))?;
     let uid = numeric_device_id(user_id).unwrap_or_else(|| "0".to_string());
     let params: Vec<(&str, String)> = vec![
@@ -282,15 +291,17 @@ fn desktop_url_and_yy(path: &str, body: &str, ms: i64, fixed_device: Option<&str
         ("user_id", uid), ("client", "desktop".into()), ("region", "cn".into()),
         ("is_desktop", "1".into()), ("desktop_version", "3.1.30".into()),
     ];
-    let url = format!("{DESKTOP_BASE}{path}?{}", params.iter().map(|(k,v)| format!("{k}={v}")).collect::<Vec<_>>().join("&"));
-    // 客户端 3.1.30 的真实拼法：encodeURIComponent(path+query) + "_" + body + md5(ms) + "ooui"。
-    let yy = format!("{}_{}{}ooui", crate::adapters::trae::urlencoding_lite(&url), if body.is_empty() { "{}" } else { body }, hex(&md5::compute(ms.to_string()).0));
+    let query = params.iter().map(|(k,v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+    // 关键：官方 wQ(url, params) 返回的是 `/path?...`，yy 只对相对路径做 encodeURIComponent，
+    // 不含 https://code.minimax.cn。带 origin 会被服务端判成无效面板（scene=4）。
+    let path_query = format!("{path}?{query}");
+    let url = format!("{DESKTOP_BASE}{path_query}");
+    let yy = format!("{}_{}{}ooui", crate::adapters::trae::urlencoding_lite(&path_query), if body.is_empty() { "{}" } else { body }, hex(&md5::compute(ms.to_string()).0));
     Ok((url, hex(&md5::compute(yy).0)))
 }
 
 /// Signed desktop transport gives Result.data as JSON text; decode exactly once.
-async fn desk_fetch_raw(url: &str, body: Option<Value>, headers: &[(String, String)]) -> Result<Value, PlatformError> {
-    let method = if headers.iter().any(|(k,_)| k.eq_ignore_ascii_case("x-signature")) && body.is_none() && url.contains("/v1/signin/status") { reqwest::Method::GET } else { reqwest::Method::POST };
+async fn desk_fetch_raw(method: reqwest::Method, url: &str, body: Option<Value>, headers: &[(String, String)]) -> Result<Value, PlatformError> {
     let mut req=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(15)).build().map_err(|e|PlatformError::Network(e.to_string()))?.request(method,url);
     for (k,v) in headers { req=req.header(k.as_str(),v.as_str()); }
     if let Some(body)=body { req=req.json(&body); }
@@ -319,7 +330,9 @@ async fn desktop_request(c: &Cred, path: &str, body: &str, ms: i64) -> Result<Va
 }
 
 async fn desktop_request_with_token(c: &Cred, bearer: &str, path: &str, body: &str, ms: i64) -> Result<Value, PlatformError> {
-    let (url, yy) = desktop_url_and_yy(path, body, ms, c.meta.get("deviceId").and_then(Value::as_str), &c.uid)?;
+    let real_uid = c.meta.get("realUserId").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&c.uid);
+    let seed = format!("{}:{}", c.uid, c.meta.get("accountKey").and_then(Value::as_str).unwrap_or(""));
+    let (url, yy) = desktop_url_and_yy(path, body, ms, c.meta.get("deviceId").and_then(Value::as_str), real_uid, &seed)?;
     let sec = ms.div_euclid(1000).to_string();
     let sig_input = format!("{sec}I*7Cf%WZ#S&%1RlZJ&C2{body}");
     let sig = hex(&md5::compute(sig_input).0);
@@ -328,7 +341,9 @@ async fn desktop_request_with_token(c: &Cred, bearer: &str, path: &str, body: &s
         ("x-signature".into(), sig), ("yy".into(), yy)];
     // Status has no body. Empty string is not JSON and must remain unset on the wire.
     let payload = if body.is_empty() { None } else { Some(serde_json::from_str::<Value>(body).map_err(|e| PlatformError::Format(e.to_string()))?) };
-    let raw = desk_fetch_raw(&url, payload, &hs).await?;
+    // 官方 axios 对无 body 的接口用 GET（profile/signin status），有 body 的用 POST。
+    let method = if body.is_empty() { reqwest::Method::GET } else { reqwest::Method::POST };
+    let raw = desk_fetch_raw(method, &url, payload, &hs).await?;
     if let Some(mut d)=raw.get("data").cloned().filter(|d| d.is_object()) {
         if raw.pointer("/base_resp/status_code").and_then(Value::as_i64)!=Some(0) { return Err(PlatformError::business_of(&raw)); }
         if let Some(m)=d.as_object_mut() { m.entry("base_resp").or_insert_with(|| raw.get("base_resp").cloned().unwrap_or_else(|| json!({"status_code":0}))); }
@@ -376,10 +391,8 @@ impl Adapter for MiniMaxAdapter {
 
     /// 校验 token：GET profile；base_resp.status_code!=0 → 业务错误
     async fn verify(&self, c: &Cred) -> Result<Value, PlatformError> {
-        let v = self.state(c).await?.raw;
-        if v.is_object() { return Ok(v); }
+        // 身份必须走 profile；不能把签到面板当成身份（旧实现导致 user_id/昵称永远取不到）。
         let v = desktop_request(c, "/matrix/api/v1/user/profile", "", now_ms()).await?;
-        // profile 也是直接返回用户对象；兼容带 data 包装的旧响应。
         let body = v.get("data").filter(|d| d.is_object()).unwrap_or(&v);
         if body.pointer("/base_resp/status_code").and_then(Value::as_i64).is_some_and(|n| n != 0) {
             return Err(PlatformError::business_of(body));
@@ -513,6 +526,23 @@ mod tests {
         let malformed_error=json!({"base_resp":{"status_code":1406010011},"data":"{}"});
         let error_envelope=data_object(&malformed_error);
         assert!(matches!(error_envelope,Err(PlatformError::Business{..})));
+    }
+
+    #[test]
+    fn desktop_signature_uses_relative_path_and_8_digit_device() {
+        let ms = 1_700_000_000_000_i64;
+        let path = "/matrix/api/v1/commerce/get_membership_info";
+        let (url, yy) = desktop_url_and_yy(path, "{}", ms, None, "580154009449562112", "seed").unwrap();
+        let path_query = url.strip_prefix(DESKTOP_BASE).unwrap();
+        assert!(path_query.starts_with(path));
+        let device = path_query.split('&')
+            .find_map(|kv| kv.strip_prefix("device_id="))
+            .expect("device_id");
+        assert_eq!(device.len(), 8, "官方 tab_device_id 是 8 位数字: {device}");
+        assert!(device.chars().all(|c| c.is_ascii_digit()));
+        let inner = format!("{}_{}{}ooui", crate::adapters::trae::urlencoding_lite(path_query), "{}", hex(&md5::compute(ms.to_string()).0));
+        assert_eq!(yy, hex(&md5::compute(inner).0));
+        assert!(!path_query.contains("https://"));
     }
 
     #[test]

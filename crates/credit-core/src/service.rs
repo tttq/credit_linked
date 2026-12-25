@@ -166,7 +166,7 @@ impl Service {
         if !meta.is_object() {
             meta = json!({});
         }
-        for key in ["region", "accountKey", "localFingerprint"] {
+        for key in ["region", "accountKey", "localFingerprint", "realUserId", "identityResolved", "avatar_url", "email"] {
             if let Some(v) = incoming.meta.get(key).filter(|v| !v.is_null()) {
                 meta[key] = v.clone();
             }
@@ -208,10 +208,14 @@ impl Service {
                 (None, None) => existing.refresh_token.is_some() || incoming.refresh_token.is_none(),
             }
         };
+        let has_identity = incoming.meta.get("realUserId").and_then(Value::as_str).is_some_and(|v| !v.is_empty());
         let mut out = incoming;
         if keep_existing {
             out.uid = existing.uid.clone();
-            out.name = existing.name.clone();
+            // 已经通过 profile 解析到官方昵称时不要被旧的“MiniMax Code”覆盖。
+            if !has_identity {
+                out.name = existing.name.clone();
+            }
             out.token = existing.token.clone();
             out.refresh_token = existing.refresh_token.clone();
             out.expires_at = existing.expires_at.clone();
@@ -255,7 +259,9 @@ impl Service {
         if let Some(c) = existing {
             cred.uid = c.uid.clone();
             cred.name = c.name.clone();
-            if c.meta.get("identityResolved").and_then(Value::as_bool) == Some(true) {
+            if c.meta.get("identityResolved").and_then(Value::as_bool) == Some(true)
+                && c.meta.get("realUserId").and_then(Value::as_str).is_some_and(|v| !v.is_empty())
+            {
                 return self.merge_minimax_local_cred(cred);
             }
         }
@@ -911,6 +917,8 @@ impl Service {
         let uid = json_id_string(profile.get("user_id").unwrap_or(&Value::Null));
         let name = profile.get("user_name").and_then(|n| n.as_str()).unwrap_or("").trim().to_string();
         if !uid.is_empty() {
+            // 签到接口的 user_id 必须是这个真实数字 ID；uid 仍可保留本机 accountKey 做稳定主键。
+            cred.meta["realUserId"] = json!(uid);
             cred.uid = uid;
         }
         if !name.is_empty() {
