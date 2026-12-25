@@ -296,8 +296,8 @@ pub async fn history(limit: Option<i64>) -> Result<serde_json::Value, String> {
 // ===== 登录 =====
 
 /// 发起平台授权登录（返回 sessionId / 授权 URL / 有效期）
-pub async fn login_start(provider: String) -> Result<serde_json::Value, String> {
-    let (sid, url, exp) = credit_core::login::start_login(&provider).await.map_err(|e| e.to_string())?;
+pub async fn login_start(provider: String, uid: Option<String>) -> Result<serde_json::Value, String> {
+    let (sid, url, exp) = credit_core::login::start_login_bound(&provider, uid.as_deref()).await.map_err(|e| e.to_string())?;
     Ok(serde_json::json!({ "sessionId": sid, "url": url, "expiresIn": exp }))
 }
 
@@ -338,6 +338,13 @@ pub async fn login_cancel_one(session_id: String) -> Result<(), String> {
 pub async fn login_cancel() -> Result<(), String> {
     credit_core::login::cancel_all();
     Ok(())
+}
+
+/// 关闭豆包专用登录窗口，并结束该账号的登录轮询。
+pub async fn doubao_close_login(uid: String) -> Result<(), String> {
+    let key = uid.strip_prefix("web:").ok_or_else(|| "豆包账号绑定无效".to_string())?.to_string();
+    credit_core::login::cancel_provider("doubao");
+    credit_core::adapters::doubao_ui::close_isolated_login(&key).await.map_err(|e| e.to_string())
 }
 
 // ===== 账号管理 =====

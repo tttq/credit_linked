@@ -15,10 +15,30 @@ use gpui_kit::*;
 // 动作方法：全部业务交互（backend 调用一律经 backend::bg 派发到全局 runtime）
 // =====================================================================
 impl AppView {
-    /// 在应用内开的独立可见配置上完成官网登录；绑定后仍需手动查一次页面状态。
-    pub fn login_doubao(&mut self, cx: &mut Context<Self>) {
-        // 复用通用登录轮询：轮询会实际读取专用窗口里的豆包网页会话，登录成功后自动绑定。
-        self.start_login("doubao", cx);
+    /// 在应用内开的独立可见配置上完成官网登录；复用该账号原有 profileKey。
+    pub fn login_doubao(&mut self, uid: String, cx: &mut Context<Self>) {
+        if matches!(self.login_seq.as_ref(), Some((p, _)) if p == "doubao") {
+            self.toast("豆包登录窗口已打开，请先完成登录或点“关闭登录窗”", cx);
+            return;
+        }
+        self.start_login("doubao", Some(uid), cx);
+    }
+
+    /// 关闭豆包专用登录窗口，并结束等待中的登录轮询。
+    pub fn close_doubao_login(&mut self, uid: String, cx: &mut Context<Self>) {
+        self.login_seq = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let r = backend::bg(async move { backend::doubao_close_login(uid).await })
+                .await.unwrap_or_else(|_| Err("task aborted".into()));
+            this.update(cx, |v, cx| {
+                match r {
+                    Ok(_) => v.toast("豆包登录窗口已关闭", cx),
+                    Err(e) => v.toast(format!("关闭登录窗口失败：{e}"), cx),
+                }
+                v.refresh_all(cx);
+            }).ok();
+        }).detach();
     }
     pub fn checkin_all(&mut self, cx: &mut Context<Self>) {
         self.toast(t("checkin_running"), cx);
@@ -144,12 +164,17 @@ impl AppView {
         }).detach();
     }
 
-    pub fn start_login(&mut self, provider: &'static str, cx: &mut Context<Self>) {
+    pub fn start_login(&mut self, provider: &'static str, uid: Option<String>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let r = backend::bg(async { backend::login_start(provider.to_string()).await })
+            let bind_uid = uid.clone();
+            let r = backend::bg(async move { backend::login_start(provider.to_string(), bind_uid).await })
                 .await.unwrap_or_else(|_| Err("task aborted".into()));
             if let Ok(res) = r {
                 let sid = res.get("sessionId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if provider == "doubao" {
+                    let active = (provider.to_string(), sid.clone());
+                    this.update(cx, |v, cx| { v.login_seq = Some(active); cx.notify(); }).ok();
+                }
                 let url = res.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 // Doubao owns its visible, private browser; do not open a second throwaway generic window.
                 if provider != "doubao" { let _ = backend::bg(async move { backend::login_open_window(url).await }).await; }
@@ -171,7 +196,12 @@ impl AppView {
                     } else { done = true; }
                     if done {
                         // 终态：自动关闭登录小窗（成功取到凭据 / 失败 / 超时都关）
-                        if provider != "doubao" { let _ = backend::bg(async { backend::login_close_window().await }).await; }
+                        if provider != "doubao" {
+                            let _ = backend::bg(async { backend::login_close_window().await }).await;
+                        } else if let Some(uid) = uid.clone() {
+                            // 登录成功后关闭专用网页；Cookie 已保存，额度查询会另起无头实例。
+                            let _ = backend::bg(async move { backend::doubao_close_login(uid).await }).await;
+                        }
                     }
                     let poll_v = poll.ok();
                     this.update(cx, move |v, cx| {

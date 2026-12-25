@@ -73,7 +73,7 @@ impl AppView {
                             .when(m.login != "none", |el| el.child(
                                 Button::new(SharedString::from(format!("add-{p}")))
                                     .label(t("add_account")).primary().small()
-                                    .on_click(cx.listener(move |this, _, _w, cx| this.start_login(p, cx))),
+                                    .on_click(cx.listener(move |this, _, _w, cx| this.start_login(p, None, cx))),
                             ))
                             .when(platform::can_import(p), |el| el.child(
                                 Button::new(SharedString::from(format!("import-{p}")))

@@ -70,6 +70,14 @@ pub fn cancel_one(session_id: &str) -> Option<String> {
     m.remove(session_id).map(|f| f.provider)
 }
 
+/// 取消某个平台的全部进行中登录（关闭登录窗口时调用）。
+pub fn cancel_provider(provider: &str) -> usize {
+    let Ok(mut m) = flows().lock() else { return 0 };
+    let before = m.len();
+    m.retain(|_, f| f.provider != provider);
+    before - m.len()
+}
+
 fn new_id() -> String { uuid::Uuid::new_v4().to_string() }
 
 fn rand_b64url(n: usize) -> String {
@@ -135,9 +143,18 @@ pub fn parse_query(raw: &str) -> HashMap<String, String> {
 
 /// 返回 (sessionId, url, expiresIn 秒)
 pub async fn start_login(provider: &str) -> Result<(String, String, u64), PlatformError> {
+    start_login_bound(provider, None).await
+}
+
+/// 绑定登录：豆包传入已有 uid（web:<profileKey>）时复用原专用浏览器配置，
+/// 避免每次点“官网登录”都生成新账号、旧账号仍停在未登录。
+pub async fn start_login_bound(provider: &str, existing_uid: Option<&str>) -> Result<(String, String, u64), PlatformError> {
     match provider {
         "doubao" => {
-            let initial=crate::adapters::doubao_ui::prepare_isolated_login().await?;
+            let initial = match existing_uid.and_then(|u| u.strip_prefix("web:")) {
+                Some(key) if !key.is_empty() => crate::adapters::doubao_ui::prepare_isolated_profile(key).await?,
+                _ => crate::adapters::doubao_ui::prepare_isolated_login().await?,
+            };
             let uid=initial.get("uid").and_then(Value::as_str).ok_or_else(||PlatformError::Local("未返回私人浏览器配置".into()))?.to_string();
             let key=uid.strip_prefix("web:").unwrap_or_default().to_string();
             let sid=new_id(); let shared=Arc::new(Mutex::new(Some(Ok(Cred { provider:"doubao".into(), uid, name:format!("豆包网页 · {}", &key[..key.len().min(8)]), meta:json!({"profileKey":key,"channel":"official-web"}), ..Default::default() }))));
@@ -438,14 +455,18 @@ pub async fn poll_login(session_id: &str) -> Result<PollOut, PlatformError> {
             // 新版登录窗口带本地 CDP 端口，可复用同一窗口，不会抢配置锁。
             if let Some(c) = c {
                 let key = c.meta.get("profileKey").and_then(Value::as_str).unwrap_or("").to_string();
-                match crate::adapters::doubao_ui::check_isolated_login(&key).await {
-                    Ok(r) if matches!(r.get("state").and_then(Value::as_str), Some("已登录" | "需要桌面端" | "可签到" | "今日已领")) => {
+                // 只读已打开的登录窗口 Cookie；不新建浏览器、不导航，避免轮询打断登录。
+                match crate::adapters::doubao_ui::check_isolated_login_if_open(&key).await {
+                    Ok(Some(r)) if r.get("loggedIn").and_then(Value::as_bool) == Some(true) => {
                         doubao_verified = true;
                         Some(c)
                     }
-                    Ok(_) => return Ok(PollOut { status: "pending".into(), credential: None, error: None }),
+                    Ok(Some(_)) => return Ok(PollOut { status: "pending".into(), credential: None, error: None }),
+                    Ok(None) => return Ok(PollOut { status: "pending".into(), credential: None, error: None }),
                     Err(PlatformError::Auth) => return Ok(PollOut { status: "pending".into(), credential: None, error: None }),
-                    Err(e) => return Ok(PollOut { status: "error".into(), credential: None, error: Some(e.to_string()) }),
+                    // 窗口刚启动时端口/Cookie 可能还读不到：保持 pending，不能把会话判死。
+                    Err(PlatformError::Local(_)) => return Ok(PollOut { status: "pending".into(), credential: None, error: None }),
+                    Err(e) => return Ok(PollOut { status: "pending".into(), credential: None, error: Some(e.to_string()) }),
                 }
             } else {
                 None

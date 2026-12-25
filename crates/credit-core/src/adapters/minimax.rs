@@ -231,7 +231,6 @@ pub async fn poll_device_login(st: &MiniStart) -> Result<MiniPoll, PlatformError
 }
 
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
-fn hex_str(bytes: &[u8]) -> String { hex(bytes) }
 
 /// The renderer passes -60 * getTimezoneOffset() (east positive).
 #[cfg(unix)]
@@ -258,26 +257,34 @@ fn now_ms() -> i64 {
 
 /// 当前已安装的 Code 3.1.30 renderer 的桌面请求流。
 /// query 的顺序参与 yy 签名；不要把原 URL 或未编码 query 直接拿来签名。
-fn desktop_url_and_yy(path: &str, body: &str, ms: i64, fixed_device: Option<&str>) -> Result<(String, String), PlatformError> {
-    let uuid = ContextId::uuid();
-    let device = fixed_device.filter(|s| !s.is_empty()).map(str::to_owned)
-        .or_else(crate::adapters::minimax_local::local_device_id)
-        .unwrap_or_else(|| ContextId::hex()[..8].to_owned());
+fn numeric_device_id(value: &str) -> Option<String> {
+    let v = value.trim();
+    (!v.is_empty() && v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit())).then(|| v.to_string())
+}
+
+/// 桌面端公开参数。
+///
+/// 服务端把 `device_id` 当 int64 解析：旧实现回退成 8 位十六进制串，
+/// `/commerce/get_membership_info` 会直接返回纯文本 400，前端只看到
+/// “expected value at line 1 column 1”。这里按 3.1.30 客户端抓到的真实
+/// 参数顺序生成，缺省值必须是数字 `0`（客户端同样发送 `device_id=0`）。
+fn desktop_url_and_yy(path: &str, body: &str, ms: i64, fixed_device: Option<&str>, user_id: &str) -> Result<(String, String), PlatformError> {
+    let device = fixed_device.and_then(numeric_device_id)
+        .or_else(|| crate::adapters::minimax_local::local_device_id().and_then(|d| numeric_device_id(&d)))
+        .unwrap_or_else(|| "0".to_string());
     let offset = timezone_offset_secs().ok_or_else(|| PlatformError::Local("无法确定本地时区偏移".into()))?;
-    // Local UTC+8 numeric offset: compute in window style without a globals-dependent timezone crate.
-    // App is distributed chiefly for CN desktop; a non-CN region can pass a real regional profile.
+    let uid = numeric_device_id(user_id).unwrap_or_else(|| "0".to_string());
     let params: Vec<(&str, String)> = vec![
         ("device_platform", "web".into()), ("biz_id", "3".into()), ("app_id", "3001".into()),
         ("version_code", "22201".into()), ("unix", ms.to_string()), ("timezone_offset", offset),
-        ("is_desktop", "1".into()), ("desktop_version", "3.1.30".into()), ("sys_language", "zh".into()),
-        ("lang", "zh".into()), ("uuid", uuid), ("device_id", device),
-        ("browser_name", "Chrome".into()), ("device_memory", "32".into()), ("cpu_core_num", "20".into()),
-        ("browser_language", "zh-CN".into()), ("browser_platform", "MacIntel".into()), ("user_id", "0".into()),
         ("timezone_id", "Asia/Shanghai".into()),
-        ("screen_width", "2560".into()), ("screen_height", "1600".into()), ("client", "desktop".into()),
+        ("sys_language", "zh".into()), ("lang", "zh".into()), ("device_id", device),
+        ("user_id", uid), ("client", "desktop".into()), ("region", "cn".into()),
+        ("is_desktop", "1".into()), ("desktop_version", "3.1.30".into()),
     ];
     let url = format!("{DESKTOP_BASE}{path}?{}", params.iter().map(|(k,v)| format!("{k}={v}")).collect::<Vec<_>>().join("&"));
-    let yy = format!("{}_{}_{}ooui", crate::adapters::trae::urlencoding_lite(&url), if body.is_empty() { "{}" } else { body }, hex(&md5::compute(ms.to_string()).0));
+    // 客户端 3.1.30 的真实拼法：encodeURIComponent(path+query) + "_" + body + md5(ms) + "ooui"。
+    let yy = format!("{}_{}{}ooui", crate::adapters::trae::urlencoding_lite(&url), if body.is_empty() { "{}" } else { body }, hex(&md5::compute(ms.to_string()).0));
     Ok((url, hex(&md5::compute(yy).0)))
 }
 
@@ -291,7 +298,11 @@ async fn desk_fetch_raw(url: &str, body: Option<Value>, headers: &[(String, Stri
     let status=r.status();
     match status.as_u16() { 401=>return Err(PlatformError::Auth), 429=>return Err(PlatformError::Rate), 403=>return Err(PlatformError::Forbidden), _=>{} }
     let bytes=r.bytes().await.map_err(|e|PlatformError::Network(e.to_string()))?;
-    let mut v:Value=serde_json::from_slice(&bytes).map_err(|e|PlatformError::Format(format!("MiniMax transport JSON: {e}")))?;
+    let mut v:Value=serde_json::from_slice(&bytes).map_err(|e|{
+        let text=String::from_utf8_lossy(&bytes);
+        let snippet=text.trim().chars().take(180).collect::<String>();
+        PlatformError::Format(format!("MiniMax transport JSON (HTTP {status}): {e}; body={snippet}"))
+    })?;
     if let Some(s)=v.get("data").and_then(Value::as_str) {
        let d:Value=serde_json::from_str(s).map_err(|e|PlatformError::Format(format!("MiniMax transport body: {e}")))?;
        if !status.is_success() { return Err(PlatformError::business_of(&v)); }
@@ -303,30 +314,12 @@ async fn desk_fetch_raw(url: &str, body: Option<Value>, headers: &[(String, Stri
     Ok(v)
 }
 
-/// Digest-only helper used by protocol tests.
-struct ContextId;
-impl ContextId {
-    fn uuid() -> String {
-        // localStorage 的 uuid 是客户端随机 uuid v4，与 server 下发的设备号不同。
-        use rand::RngCore as _;
-        let mut b = [0u8; 16]; rand::rngs::OsRng.fill_bytes(&mut b);
-        b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
-        let s = hex(&b); format!("{}-{}-{}-{}-{}", &s[0..8], &s[8..12], &s[12..16], &s[16..20], &s[20..32])
-    }
-
-    #[allow(dead_code)]
-    fn hex() -> String {
-        use rand::RngCore;
-        let mut b = [0u8; 16]; rand::thread_rng().fill_bytes(&mut b); hex(&b)
-    }
-}
-
 async fn desktop_request(c: &Cred, path: &str, body: &str, ms: i64) -> Result<Value, PlatformError> {
     desktop_request_with_token(c, &c.token, path, body, ms).await
 }
 
 async fn desktop_request_with_token(c: &Cred, bearer: &str, path: &str, body: &str, ms: i64) -> Result<Value, PlatformError> {
-    let (url, yy) = desktop_url_and_yy(path, body, ms, c.meta.get("deviceId").and_then(Value::as_str))?;
+    let (url, yy) = desktop_url_and_yy(path, body, ms, c.meta.get("deviceId").and_then(Value::as_str), &c.uid)?;
     let sec = ms.div_euclid(1000).to_string();
     let sig_input = format!("{sec}I*7Cf%WZ#S&%1RlZJ&C2{body}");
     let sig = hex(&md5::compute(sig_input).0);
@@ -386,7 +379,12 @@ impl Adapter for MiniMaxAdapter {
         let v = self.state(c).await?.raw;
         if v.is_object() { return Ok(v); }
         let v = desktop_request(c, "/matrix/api/v1/user/profile", "", now_ms()).await?;
-        Ok(data_object(&v)?.clone())
+        // profile 也是直接返回用户对象；兼容带 data 包装的旧响应。
+        let body = v.get("data").filter(|d| d.is_object()).unwrap_or(&v);
+        if body.pointer("/base_resp/status_code").and_then(Value::as_i64).is_some_and(|n| n != 0) {
+            return Err(PlatformError::business_of(body));
+        }
+        Ok(body.clone())
     }
 
     /// 查签到状态：取 data.days 中 is_today 那天的记录作为 raw
@@ -395,8 +393,19 @@ impl Adapter for MiniMaxAdapter {
         let v = v?;
         let panel = data_object(&v)?;
         let st = valid_panel(panel)?;
-        // 2=可领 3=已签
-        Ok(CheckinState { checked: st == 3, claimable: st == 2, raw: panel.clone(), ..Default::default() })
+        // scene: 0 Unknown / 1 First / 2 Active / 3 Completed / 4 Broken。
+        // Broken 面板仍可能残留一条 status=2 的“今日”，但这只是服务端占位，
+        // claim 会被接受却不落地（下次状态仍然是 2），表现为无限重复签到。
+        // 只有 Active/First 才允许真正领取。
+        let scene = number(panel, "scene").unwrap_or(-1.0) as i64;
+        let open = matches!(scene, 1 | 2);
+        Ok(CheckinState {
+            checked: st == 3,
+            claimable: st == 2 && open,
+            requires_manual: Some(false),
+            raw: panel.clone(),
+            ..Default::default()
+        })
     }
 
     /// 领取签到：claim_result 1=成功 2=今日已领，其余按 pending 处理
@@ -405,7 +414,15 @@ impl Adapter for MiniMaxAdapter {
             return Ok(Receipt { status: "already".into(), amount: None, message: Some("今日已领取".into()) });
         }
         if !st.claimable {
-            return Ok(Receipt { status: "no-activity".into(), amount: None, message: Some("当前暂无可领取的签到活动（该平台此刻没有可领奖励，或今日已领完）".into()) });
+            let scene = st.raw.get("scene").and_then(Value::as_i64).unwrap_or(-1);
+            let message = if scene == 4 {
+                "MiniMax 签到面板当前不可用（官方返回 Broken），今日没有可领取的奖励"
+            } else if scene == 3 {
+                "MiniMax 本轮签到已完成，今日没有可领取的奖励"
+            } else {
+                "当前暂无可领取的签到活动（该平台此刻没有可领奖励，或今日已领完）"
+            };
+            return Ok(Receipt { status: "no-activity".into(), amount: None, message: Some(message.into()) });
         }
         // 桌面客户端发送真正空的 JSON 对象，不能把“没有数据”编码成请求 token。
         // 只接受 from state 的服务端面板；不要从历史缓存伪造可领取状态。
@@ -433,15 +450,19 @@ impl Adapter for MiniMaxAdapter {
     /// 查会员额度（get_membership_info），剩余积分取 op_credit_summary
     async fn quota(&self, c: &Cred) -> Result<Quota, PlatformError> {
         let v = desktop_request(c, "/matrix/api/v1/commerce/get_membership_info", "{}", now_ms()).await?;
-        data_object(&v)?;
+        // 该接口直接返回会员对象（没有 data 包装），不能复用 data_object。
+        let body = v.get("data").filter(|d| d.is_object()).unwrap_or(&v);
+        if body.pointer("/base_resp/status_code").and_then(Value::as_i64).is_some_and(|n| n != 0) {
+            return Err(PlatformError::business_of(body));
+        }
         // op_credit_summary.total_remaining_amount 可能是字符串（"799.884"）或数字
-        let remaining = v.pointer("/op_credit_summary/total_remaining_amount").and_then(|r| match r {
+        let remaining = body.pointer("/op_credit_summary/total_remaining_amount").and_then(|r| match r {
             serde_json::Value::Number(n) => n.as_f64(),
             serde_json::Value::String(s) => s.parse::<f64>().ok(),
             _ => None,
         })
-        .or_else(|| v.get("total_remains_credit").and_then(|r| r.as_f64()));
-        Ok(Quota { remaining, parts: Value::Null, sampled_at: now_iso() })
+        .or_else(|| body.get("total_remains_credit").and_then(|r| r.as_f64()));
+        Ok(Quota { remaining, parts: body.clone(), sampled_at: now_iso() })
     }
 
     /// refresh_token 续期；invalid_grant = RT 已轮换作废，需重新登录

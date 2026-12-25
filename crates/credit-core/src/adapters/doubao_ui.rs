@@ -42,11 +42,41 @@ pub(crate) async fn ensure_isolated_profile(key: &str) -> Result<(), PlatformErr
     if let Ok(meta)=tokio::fs::symlink_metadata(&final_path).await { if !meta.is_dir() { return Err(PlatformError::Local("登录配置路径不可用".into())); } }
     Ok(())
 }
+/// 只读浏览器 Cookie 判断是否登录：不导航、不刷新页面，避免轮询把用户正在
+/// 操作的登录页反复跳走。豆包登录成功后一定会有 sessionid / sessionid_ss。
 pub(crate) async fn check_isolated_login(key: &str) -> Result<Value, PlatformError> {
     validate_profile_key(key)?;
     ensure_isolated_profile(key).await?;
     let cred = cred_for_key(key);
-    timeout(BUDGET,drive(&cred,"state")).await.map_err(|_| PlatformError::Local("检查豆包登录超时；未提交领取".into()))?
+    timeout(Duration::from_secs(20), drive(&cred, "cookies"))
+        .await.map_err(|_| PlatformError::Local("检查豆包登录超时；未提交领取".into()))?
+}
+
+/// 登录轮询专用：只检查已经打开的可见窗口，绝不为了探测而新建浏览器/页签。
+pub(crate) async fn check_isolated_login_if_open(key: &str) -> Result<Option<Value>, PlatformError> {
+    validate_profile_key(key)?;
+    let profile = profile_for(&cred_for_key(key));
+    let devtools = profile.join("DevToolsActivePort");
+    let Some(url) = live_devtools(&devtools).await else { return Ok(None); };
+    Ok(Some(cookie_snapshot_url(&url).await?))
+}
+
+/// 关闭这个账号的专用登录窗口。只发 Browser.close，不触碰系统浏览器。
+pub async fn close_isolated_login(key: &str) -> Result<(), PlatformError> {
+    validate_profile_key(key)?;
+    let profile = profile_for(&cred_for_key(key));
+    let devtools = profile.join("DevToolsActivePort");
+    let Some(url) = live_devtools(&devtools).await else {
+        let _ = tokio::fs::remove_file(&devtools).await;
+        return Err(PlatformError::Local("没有找到正在运行的豆包登录窗口".into()));
+    };
+    let (mut ws, _) = connect_async(&url).await.map_err(|e| PlatformError::Local(format!("无法连接豆包登录窗口: {e}")))?;
+    let mut ids = 0;
+    // Chrome 往往在回包前就断开连接，socket 错误不代表窗口没关。
+    let _ = cdp(&mut ws, &mut ids, None, "Browser.close", json!({})).await;
+    let _ = ws.close(None).await;
+    let _ = tokio::fs::remove_file(&devtools).await;
+    Ok(())
 }
 /// 只读官方网页的额度汇总接口（与网页客户端同源、同 Cookie），不调用任何领取接口。
 pub(crate) async fn quota(key: &str) -> Result<Value, PlatformError> {
@@ -62,7 +92,13 @@ fn cred_for_key(key: &str) -> Cred {
 pub(crate) async fn prepare_isolated_login() -> Result<Value, PlatformError> {
     let mut key = [0u8; 16]; rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key);
     let key: String = key.iter().map(|b| format!("{b:02x}")).collect();
-    ensure_isolated_profile(&key).await?;
+    prepare_isolated_profile(&key).await
+}
+
+/// 绑定已有账号时复用原来的 profileKey，不能每次登录都新建一套配置。
+pub(crate) async fn prepare_isolated_profile(key: &str) -> Result<Value, PlatformError> {
+    validate_profile_key(key)?;
+    ensure_isolated_profile(key).await?;
     Ok(json!({"uid":format!("web:{key}"), "profileKey":key, "name":"豆包网页"}))
 }
 pub async fn start_isolated_login() -> Result<Value, PlatformError> {
@@ -73,6 +109,9 @@ pub async fn start_isolated_login() -> Result<Value, PlatformError> {
 pub(crate) async fn launch_isolated_login(prepared: &Value) -> Result<(), PlatformError> {
     let key = prepared.get("profileKey").and_then(Value::as_str).unwrap_or_default().to_string();
     validate_profile_key(&key)?;
+    // 窗口已经开着就复用，不要第二次拉起同一 user-data-dir（Chrome 会单例转发后退出）。
+    let profile = profile_for(&cred_for_key(&key));
+    if live_devtools(&profile.join("DevToolsActivePort")).await.is_some() { return Ok(()); }
     let uid = format!("web:{key}");
     let cred = Cred { provider:"doubao".into(), uid, name:"豆包".into(), meta:json!({"profileKey":key}), ..Default::default() };
     drive(&cred, "login").await?;
@@ -97,6 +136,45 @@ fn chrome_candidates() -> Vec<PathBuf> {
 }
 struct Browser(Child);
 impl Drop for Browser { fn drop(&mut self) { let _ = self.0.start_kill(); } }
+
+fn has_doubao_session(cookies: &[Value]) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_secs() as f64;
+    cookies.iter().any(|c| {
+        let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+        let domain = c.get("domain").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        let value = c.get("value").and_then(Value::as_str).unwrap_or("");
+        let expires = c.get("expires").and_then(Value::as_f64).unwrap_or(-1.0);
+        matches!(name, "sessionid" | "sessionid_ss")
+            && !value.is_empty()
+            && (domain == "doubao.com" || domain.ends_with(".doubao.com"))
+            && (expires < 1.0 || expires > now)
+    })
+}
+
+async fn cookie_snapshot(ws: &mut Socket, ids: &mut u32) -> Result<Value, PlatformError> {
+    let r = cdp(ws, ids, None, "Storage.getCookies", json!({})).await?;
+    let cookies = r.get("cookies").and_then(Value::as_array).cloned().unwrap_or_default();
+    if has_doubao_session(&cookies) {
+        Ok(json!({
+            "state": "已登录", "loggedIn": true, "selectorVersion": 3,
+            "message": "豆包网页已登录；每日签到活动仅在豆包电脑版开放，网页端可查询额度"
+        }))
+    } else {
+        Ok(json!({
+            "state": "需要登录", "loggedIn": false, "selectorVersion": 3,
+            "message": "豆包网页未登录；请在这个专用窗口完成登录"
+        }))
+    }
+}
+
+async fn cookie_snapshot_url(url: &str) -> Result<Value, PlatformError> {
+    let (mut ws, _) = connect_async(url).await.map_err(|e| PlatformError::Local(format!("无法连接豆包专用浏览器: {e}")))?;
+    let mut ids = 0;
+    let r = cookie_snapshot(&mut ws, &mut ids).await;
+    let _ = ws.close(None).await;
+    r
+}
 async fn drive(cred: &Cred, action: &str) -> Result<Value, PlatformError> {
     let exe = chrome_candidates().into_iter().find(|p| p.is_file()).ok_or_else(|| PlatformError::Local("豆包需要本机 Chrome / Edge，可设 CREDIT_DOUBAO_CHROME 指定独立浏览器".into()))?;
     let profile = profile_for(cred);
@@ -172,6 +250,47 @@ async fn live_devtools(path: &std::path::Path) -> Option<String> {
 async fn drive_connected(ws_url: &str, action: &str, deadline: Instant, close_browser: bool) -> Result<Value, PlatformError> {
     let (mut ws, _) = connect_async(ws_url).await.map_err(|e| PlatformError::Local(format!("无法连接专用浏览器: {e}")))?;
     let mut ids = 0;
+    // 登录态只读 Cookie：不创建页签、不导航，轮询不会打断用户操作。
+    if action == "cookies" {
+        let result = cookie_snapshot(&mut ws, &mut ids).await;
+        if close_browser { let _ = cdp(&mut ws, &mut ids, None, "Browser.close", json!({})).await; }
+        let _ = ws.close(None).await;
+        return result;
+    }
+    if action == "quota" {
+        let login = cookie_snapshot(&mut ws, &mut ids).await?;
+        if login.get("loggedIn").and_then(Value::as_bool) != Some(true) {
+            if close_browser { let _ = cdp(&mut ws, &mut ids, None, "Browser.close", json!({})).await; }
+            let _ = ws.close(None).await;
+            return Ok(json!({"ok":false,"state":"需要登录","error":"豆包网页未登录"}));
+        }
+        let t = cdp(&mut ws, &mut ids, None, "Target.createTarget", json!({"url":PAGE})).await?;
+        let tid = t.get("targetId").and_then(Value::as_str).ok_or_else(|| PlatformError::Local("无法创建专用页签".into()))?.to_string();
+        let s = cdp(&mut ws, &mut ids, None, "Target.attachToTarget", json!({"targetId":tid,"flatten":true})).await?;
+        let sid = s.get("sessionId").and_then(Value::as_str).ok_or_else(|| PlatformError::Local("无法连接专用页签".into()))?.to_string();
+        cdp(&mut ws, &mut ids, Some(&sid), "Page.enable", json!({})).await?;
+        let mut last = json!({"ok":false,"state":"需要登录","error":"豆包额度接口未返回数据"});
+        while Instant::now() < deadline {
+            sleep(Duration::from_millis(500)).await;
+            // 页面刚导航时执行上下文会切换，Runtime.evaluate 可能短暂失败；重试到超时。
+            let Ok(q) = quota_snapshot(&mut ws, &mut ids, &sid).await else { continue };
+            let ready = q.get("ok").and_then(Value::as_bool) == Some(true)
+                || q.get("status").and_then(Value::as_u64).is_some_and(|n| n >= 400);
+            last = q;
+            if ready { break; }
+        }
+        let _ = cdp(&mut ws, &mut ids, None, "Target.closeTarget", json!({"targetId":tid})).await;
+        if close_browser { let _ = cdp(&mut ws, &mut ids, None, "Browser.close", json!({})).await; }
+        let _ = ws.close(None).await;
+        return Ok(last);
+    }
+    // 网页端没有签到卡片；state 同样只读 Cookie，不加载页面。
+    if action == "state" {
+        let result = cookie_snapshot(&mut ws, &mut ids).await;
+        if close_browser { let _ = cdp(&mut ws, &mut ids, None, "Browser.close", json!({})).await; }
+        let _ = ws.close(None).await;
+        return result;
+    }
     let t = cdp(&mut ws, &mut ids, None, "Target.createTarget", json!({"url":"about:blank"})).await?;
     let tid = t.get("targetId").and_then(Value::as_str).ok_or_else(|| PlatformError::Local("无法创建专用页签".into()))?.to_string();
     let s = cdp(&mut ws, &mut ids, None, "Target.attachToTarget", json!({"targetId":tid,"flatten":true})).await?;
@@ -231,13 +350,6 @@ async fn drive_connected(ws_url: &str, action: &str, deadline: Instant, close_br
         }
         tick += 1;
         sleep(Duration::from_millis(600)).await;
-    }
-    if action == "quota" {
-        if result.get("loggedIn").and_then(Value::as_bool) == Some(true) {
-            result = quota_snapshot(&mut ws, &mut ids, &sid).await?;
-        } else {
-            result = json!({"ok":false,"state":"需要登录","error":"豆包网页未登录"});
-        }
     }
     if close_browser { let _ = cdp(&mut ws, &mut ids, None, "Browser.close", json!({})).await; }
     else { let _ = cdp(&mut ws, &mut ids, None, "Target.closeTarget", json!({"targetId":tid})).await; }
@@ -328,3 +440,38 @@ async fn click_checked(ws: &mut Socket, ids: &mut u32, sid: &str, label: &str) -
     Ok(clicked)
 }
 
+
+
+#[cfg(test)]
+mod cookie_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn probe_real_profile_quota() {
+        let key = std::env::var("DOUBAO_KEY").expect("DOUBAO_KEY");
+        match quota(&key).await {
+            Ok(v) => println!("quota: {}", serde_json::to_string(&v).unwrap_or_default()),
+            Err(e) => panic!("quota failed: {e}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn probe_real_profile_cookie() {
+        let key = std::env::var("DOUBAO_KEY").expect("DOUBAO_KEY");
+        match check_isolated_login(&key).await {
+            Ok(v) => println!("cookie check: {v}"),
+            Err(e) => panic!("cookie check failed: {e}"),
+        }
+    }
+
+    #[test]
+    fn detects_only_live_doubao_session_cookies() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as f64;
+        assert!(has_doubao_session(&[json!({"name":"sessionid","value":"x","domain":".doubao.com","expires":now+3600.0})]));
+        assert!(!has_doubao_session(&[json!({"name":"sessionid","value":"","domain":".doubao.com","expires":now+3600.0})]));
+        assert!(!has_doubao_session(&[json!({"name":"sessionid","value":"x","domain":".doubao.com","expires":now-1.0})]));
+        assert!(!has_doubao_session(&[json!({"name":"sessionid","value":"x","domain":".example.com","expires":now+3600.0})]));
+    }
+}
