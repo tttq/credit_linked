@@ -900,8 +900,27 @@ impl Service {
         n
     }
 
+    /// MiniMax 导入时 uid 会从 accountKey 修正成官方 user_id；历史记录仍挂在旧 id 下，
+    /// 会让账号路由的「签到额度」只显示最近一天。这里把旧 id 的历史归并到当前账号，
+    /// 已有同名账号（说明不是同一身份）时跳过，避免误合并。
+    fn repair_history_aliases(&self) {
+        let Ok(accounts) = self.store.list_accounts() else { return };
+        for (provider, uid, _name, _secret, auth) in &accounts {
+            if provider != "minimax" { continue; }
+            let Ok(cred) = serde_json::from_str::<Cred>(auth) else { continue };
+            let real = cred.meta.get("realUserId").and_then(Value::as_str).unwrap_or("").trim();
+            if real.is_empty() || real == uid { continue; }
+            if accounts.iter().any(|(p, u, _, _, _)| p == provider && u == real) { continue; }
+            let _ = self.store.merge_history_account_id(
+                &format!("{provider}:{real}"),
+                &format!("{provider}:{uid}"),
+            );
+        }
+    }
+
     pub fn ui_snapshot(&self) -> Value {
         self.prune_dirty_accounts();
+        self.repair_history_aliases();
         self.reconcile_statuses();
         let accounts = self.store.list_accounts_full().unwrap_or_default();
         let history = self.store.list_history(50).unwrap_or_default();

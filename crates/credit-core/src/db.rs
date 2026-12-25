@@ -300,6 +300,18 @@ pub fn checkin_ledger(&self, cycle: &str) -> anyhow::Result<HashMap<String, Chec
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
+/// 把历史记录从旧账号 id 归并到当前账号 id（身份修正后清理孤儿记录）。
+pub fn merge_history_account_id(&self, from: &str, to: &str) -> anyhow::Result<usize> {
+    if from == to {
+        return Ok(0);
+    }
+    let conn = self.conn.lock().unwrap();
+    Ok(conn.execute(
+        "UPDATE history SET account_id = ?2 WHERE account_id = ?1",
+        rusqlite::params![from, to],
+    )?)
+}
+
 /// 最近历史（UI 展示用）。
 pub fn list_history(&self, limit: i64) -> anyhow::Result<Vec<HistoryRow>> {
     let conn = self.conn.lock().unwrap();
