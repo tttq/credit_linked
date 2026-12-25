@@ -7,6 +7,7 @@
 //! - 路由规则（gw_rules）：按模型前缀把请求固定到指定平台/账号，UI 可管理
 
 use std::sync::Arc;
+use serde_json::Value;
 
 use credit_core::adapters::Cred;
 use credit_core::db::Store;
@@ -142,7 +143,10 @@ impl Router {
             let Ok(c) = serde_json::from_str::<Cred>(&auth) else { continue };
             // codearts 凭据在 meta（STS AK/SK），token 主字段为空是正常的
             let codearts_family = p.starts_with("codearts");
-            if c.token.is_empty() && !codearts_family {
+            // 豆包凭据走专用浏览器 Cookie，token 主字段为空是正常的；只要求 profileKey 存在。
+            let doubao_cookie = p == "doubao"
+                && c.meta.get("profileKey").and_then(Value::as_str).is_some_and(|k| !k.is_empty());
+            if c.token.is_empty() && !codearts_family && !doubao_cookie {
                 continue;
             }
             if platform == Platform::TraeEnterprise {
@@ -180,7 +184,9 @@ impl Router {
         let rows = self.store.list_accounts().ok()?;
         let (_, _, _, _, auth) = rows.into_iter().find(|(ap, au, _, _, _)| ap == p && au == u)?;
         let cred = serde_json::from_str::<Cred>(&auth).ok()?;
-        if (cred.token.is_empty() && !p.starts_with("codearts"))
+        let doubao_cookie = p == "doubao"
+            && cred.meta.get("profileKey").and_then(Value::as_str).is_some_and(|k| !k.is_empty());
+        if (cred.token.is_empty() && !p.starts_with("codearts") && !doubao_cookie)
             || (platform == Platform::TraeEnterprise && !Self::is_enterprise_cred(&cred)) {
             return None;
         }

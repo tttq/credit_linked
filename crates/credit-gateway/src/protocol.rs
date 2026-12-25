@@ -91,8 +91,9 @@ pub enum Platform {
     TraeIntl,         // Trae 国际 SG
     Zcode,            // ZCode（智谱）— open.bigmodel.cn OpenAI 兼容
     Minimax,          // MiniMax — anthropic 兼容通道（OAuth token 或 API key）
-    Qoder,            // Qoder — 无公开 chat 协议（签到/额度保留）
-    CodeArts,         // 华为码道 — 无公开 chat 协议（签到/额度保留）
+    Qoder,            // Qoder — 国内 chat 通道
+    CodeArts,         // 华为码道 — IDE/桌面双通道
+    Doubao,           // 豆包 — 网页 samantha 对话通道（Cookie 会话）
 }
 
 impl Platform {
@@ -108,6 +109,7 @@ impl Platform {
             "minimax" => Some(Platform::Minimax),
             "qoder" => Some(Platform::Qoder),
             "codearts" | "codearts-desktop" => Some(Platform::CodeArts),
+            "doubao" => Some(Platform::Doubao),
             _ => None,
         }
     }
@@ -124,13 +126,14 @@ impl Platform {
             Platform::Minimax => "minimax",
             Platform::Qoder => "qoder",
             Platform::CodeArts => "codearts",
+            Platform::Doubao => "doubao",
         }
     }
 
     /// 全部平台（管理面清单顺序）
-    pub fn all() -> [Platform; 9] {
+    pub fn all() -> [Platform; 10] {
         [Platform::WorkBuddy, Platform::WorkBuddyIntl, Platform::Trae, Platform::TraeEnterprise, Platform::TraeIntl,
-         Platform::Zcode, Platform::Minimax, Platform::Qoder, Platform::CodeArts]
+         Platform::Zcode, Platform::Minimax, Platform::Qoder, Platform::CodeArts, Platform::Doubao]
     }
 
     /// 中文显示名（UI 用）
@@ -145,6 +148,7 @@ impl Platform {
             Platform::Minimax => "MiniMax",
             Platform::Qoder => "Qoder",
             Platform::CodeArts => "华为码道",
+            Platform::Doubao => "豆包",
         }
     }
 
@@ -159,6 +163,7 @@ impl Platform {
             Platform::Minimax => "minimax",
             Platform::Qoder => "qoder",
             Platform::CodeArts => "codearts",
+            Platform::Doubao => "doubao",
         }
     }
 
@@ -167,7 +172,8 @@ impl Platform {
         matches!(self,
             Platform::WorkBuddy | Platform::WorkBuddyIntl
             | Platform::Trae | Platform::TraeEnterprise | Platform::TraeIntl
-            | Platform::Zcode | Platform::Minimax | Platform::Qoder | Platform::CodeArts)
+            | Platform::Zcode | Platform::Minimax | Platform::Qoder | Platform::CodeArts
+            | Platform::Doubao)
     }
 
 }
@@ -1257,6 +1263,66 @@ pub const CODEARTS_CHAT_BASE: &str = "https://snap-access.cn-north-4.myhuaweiclo
 pub const CODEARTS_CHAT_BASE_FALLBACK: &str = "https://snap-access.cn-north-4.myhuaweicloud.cn";
 /// kernel 头白名单 maas_type 用（benefit/education 渠道），默认对话不带
 pub const CODEARTS_CLIENT_VERSION: &str = "0.2.9";
+
+/// 豆包网页 `samantha/chat/completion` 请求体。
+///
+/// 网页接口是**单条消息**协议，没有 OpenAI 的 messages 数组；多轮由网关把历史
+/// 展平成对话记录，最后一条用户消息仍是当前问题。这样不依赖网页会话 ID，
+/// 也避免把用户的豆包历史会话写进账号（网关请求保持无痕）。
+pub fn doubao_chat_body(messages: &[Value], system: &str, model: &str) -> Value {
+    let mut lines: Vec<String> = Vec::new();
+    if !system.trim().is_empty() {
+        lines.push(format!("System: {}", system.trim()));
+    }
+    for m in messages {
+        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+        let text = content_text(m.get("content"));
+        if text.trim().is_empty() { continue; }
+        let label = match role {
+            "system" => "System",
+            "assistant" => "Assistant",
+            "tool" => "Tool",
+            _ => "User",
+        };
+        lines.push(format!("{label}: {}", text.trim()));
+    }
+    // 只有一条 user 且没有 system 时直接发原文，最贴近网页输入框的行为。
+    let only_user = system.trim().is_empty()
+        && messages.iter().filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("user")).count() == 1
+        && messages.iter().filter(|m| !content_text(m.get("content")).trim().is_empty()).count() == 1;
+    let prompt = if only_user {
+        messages.iter().map(|m| content_text(m.get("content"))).find(|s| !s.trim().is_empty()).unwrap_or_default()
+    } else {
+        format!("以下是对话记录。请只回复最后一条用户消息。\n\n{}", lines.join("\n\n"))
+    };
+    let deep_think = model.to_ascii_lowercase().contains("think");
+    json!({
+        "messages": [{
+            "content": json!({"text": prompt}).to_string(),
+            "content_type": 2001,
+            "attachments": [],
+            "references": [],
+        }],
+        "completion_option": {
+            "is_regen": false,
+            "with_suggest": false,
+            "need_create_conversation": true,
+            "launch_stage": 1,
+            "is_replace": false,
+            "is_delete": false,
+            "is_ai_playground": false,
+            "memory_type": 2,
+            "message_from": 0,
+            "use_deep_think": deep_think,
+            "use_auto_cot": false,
+            "resend_for_regen": false,
+            "enable_commerce_credit": false,
+        },
+        "evaluate_option": {"web_ab_params": ""},
+        "local_conversation_id": uuid::Uuid::new_v4().to_string(),
+        "local_message_id": uuid::Uuid::new_v4().to_string(),
+    })
+}
 
 /// 码道 chat body：OpenAI 兼容 + stream_options.include_usage + enable_thinking
 /// （kernel chat_core.rs 逆向：无 sessionId/agentId，多轮靠完整 messages 重发）

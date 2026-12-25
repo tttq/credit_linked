@@ -453,6 +453,9 @@ impl AppView {
                 match r {
                     Ok(_) => {
                         v.toast(format!("{}{}", t("switched_platform"), label), cx);
+                        // 切换平台后清掉旧平台的模型，避免把上一个平台的模型 ID 发给新平台。
+                        v.gw_models.clear();
+                        v.gw_test_model = None;
                         // 切换平台后，同时刷新网关状态和主账号列表（确保所有平台数据同步）
                         v.refresh_gateway(cx);
                         v.refresh_all(cx);
@@ -552,6 +555,11 @@ impl AppView {
                     v.gw_test_status = t("no_accounts_or_expired").to_string();
                 } else {
                     v.gw_test_status = tf("n_models", &[("n", models.len().to_string())]);
+                }
+                // 新平台第一次刷新时给下拉一个真实默认值，否则 simple_select 没有当前项，
+                // 界面看起来像「模型列表为空」，用户没法直接点发送测试。
+                if v.gw_test_model.as_deref().map_or(true, |cur| !models.iter().any(|(id, _)| id == cur)) {
+                    v.gw_test_model = models.first().map(|(id, _)| id.clone());
                 }
                 v.gw_models = models;
                 cx.notify();

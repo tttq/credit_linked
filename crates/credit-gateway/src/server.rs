@@ -305,6 +305,7 @@ async fn refresh_creds_from_local(st: &Arc<GatewayState>, platform: Platform, st
         Platform::CodeArts => {
             if stale.provider == "codearts-desktop" { "codearts-desktop" } else { "codearts" }
         }
+        Platform::Doubao => "doubao",
         _ => provider,
     };
     match svc.heal_cred(provider, stale).await {
@@ -381,6 +382,10 @@ async fn fetch_models_for(st: &Arc<GatewayState>, platform: Platform, raw: &str)
     if cred.is_none() {
         cred = fallback.first().cloned();
     }
+    // 豆包模型目录是静态别名（网页端不开放具体底层模型名），不依赖 Cookie 是否已缓存。
+    if platform == Platform::Doubao {
+        return Some(upstream::doubao_models());
+    }
     // ZCode 的模型目录是静态清单（不依赖凭据）：没有账号/只剩 API Key 时也要能列出模型，
     // 否则客户端在「仅配 API Key」的情况下会看不到任何 ZCode 模型。
     if cred.is_none() && platform == Platform::Zcode {
@@ -400,6 +405,7 @@ async fn fetch_models_for(st: &Arc<GatewayState>, platform: Platform, raw: &str)
             Platform::Minimax => upstream::minimax_fetch_models(&cred).await,
             Platform::Qoder => upstream::qoder_fetch_models(&cred).await,
             Platform::CodeArts => upstream::codearts_fetch_models(&cred, desktop_channel).await,
+            Platform::Doubao => return Some(upstream::doubao_models()),
         };
         match out {
             Ok(ms) => return Some(ms),
@@ -462,6 +468,13 @@ async fn refresh_creds_for(st: &Arc<GatewayState>, platform: Platform, stale: &C
             } else {
                 Err(())
             }
+        }
+        Platform::Doubao => {
+            // 豆包会话不落库；清缓存后由下一次请求重新读专用浏览器 Cookie。
+            if let Some(k) = stale.meta.get("profileKey").and_then(Value::as_str) {
+                upstream::invalidate_doubao_session(k);
+            }
+            Err(())
         }
         Platform::Qoder => {
             if svc.import_account("qoder", false).await.is_ok() {
@@ -1121,7 +1134,7 @@ async fn chat_completions(
                             if let Some(next) = creds.iter().find(|c| {
                                 let r = format!("{}:{}", c.provider, c.uid);
                                 let pk = quota_key(platform, &c.uid);
-                                r != cur_ref && !c.token.is_empty() && !quota_cooldown_active(&pk)
+                                r != cur_ref && cred_can_failover(platform, c) && !quota_cooldown_active(&pk)
                             }) {
                                 let next_ref = format!("{}:{}", next.provider, next.uid);
                                 let _ = st.store.set_setting("gw_account", &next_ref);
@@ -1138,6 +1151,7 @@ async fn chat_completions(
                             Platform::Zcode if upstream::zcode_env_api_key().is_some() => final_msg,
                             Platform::Zcode => format!("{msg} | 已自动同步并尝试拉起本机 ZCode 客户端刷新令牌；若仍失败，请在 ZCode 客户端重新登录，再点账号管理的「扫描本机」"),
                             Platform::CodeArts => format!("{msg} | 已自动同步并尝试拉起本机码道客户端刷新 STS；若仍失败，请在码道客户端重新登录，再点账号管理的「扫描本机」"),
+                            Platform::Doubao => format!("{msg} | 请在账号管理里点豆包「官网登录」，扫码完成后再重试"),
                             _ => final_msg,
                         };
                     }
@@ -1170,6 +1184,13 @@ fn quota_key(platform: Platform, uid: &str) -> String {
     format!("{}:{}", platform.as_str(), uid)
 }
 
+/// 账号是否能作为换号候选：豆包没有 token，凭据是专用浏览器 profileKey。
+fn cred_can_failover(platform: Platform, c: &Cred) -> bool {
+    if !c.token.is_empty() { return true; }
+    platform == Platform::Doubao
+        && c.meta.get("profileKey").and_then(Value::as_str).is_some_and(|k| !k.is_empty())
+}
+
 /// 平台业务码中属于「账号当前不可用、但账号本身健康」的集合。
 ///
 /// 这类错误必须走「冷却 + 换号」，**绝不能标 failed**：账号没坏，换号或等限流窗口过去即可恢复。
@@ -1180,6 +1201,9 @@ fn is_account_unavailable_code(platform: Platform, code: &str) -> bool {
         Platform::Trae | Platform::TraeEnterprise | Platform::TraeIntl => code == "4011",
         // Qoder：110 = todayUsageLimitExceeded
         Platform::Qoder => code == "110",
+        // 豆包网页：710022002 访问频繁 / 710022004 需要安全验证。账号本身没坏，
+        // 但连续硬打只会加重风控，按账号冷却后换号或等窗口恢复。
+        Platform::Doubao => matches!(code, "710022002" | "710022004"),
         _ => false,
     }
 }
@@ -1217,6 +1241,8 @@ fn looks_like_auth_error(platform: Platform, code: &str, msg: &str) -> bool {
         || msg.contains("Unauthorized")
         || msg.contains("令牌已过期")
         || msg.contains("登录已失效")
+        || msg.contains("豆包网页登录已过期")
+        || msg.contains("游客态")
         || msg.contains("AUTH:")
         || msg.contains("1806")
         || msg.contains("APIG.0301")
@@ -1247,6 +1273,7 @@ fn is_quota_exhausted_msg(msg: &str) -> bool {
         || m.contains("insufficient_balance")
         || m.contains("quota exhausted")
         || m.contains("rate_limit")
+        || m.contains("访问频繁") || m.contains("安全验证")
 }
 
 /// 额度冷却时长：到次日（北京时间）再加 5 分钟；兜底 6 小时，上限 12 小时。
@@ -1339,7 +1366,7 @@ async fn dispatch_stream(
     let pool: std::sync::Arc<Vec<Cred>> = std::sync::Arc::new({
         let mut v = vec![cred.clone()];
         for c in alternates {
-            if c.uid == cred.uid || c.token.is_empty() {
+            if c.uid == cred.uid || !cred_can_failover(platform, c) {
                 continue;
             }
             let k = quota_key(platform, &c.uid);
@@ -1558,6 +1585,10 @@ async fn dispatch_once(
             let mut body = crate::protocol::minimax_chat_body(messages, system, model, max_tokens);
             crate::protocol::attach_anthropic_tools(&mut body, tools, tool_choice);
             upstream::minimax_chat_stream(cred, body).await.map_err(|e| ("upstream".to_string(), e))
+        }
+        Platform::Doubao => {
+            let body = crate::protocol::doubao_chat_body(messages, system, model);
+            upstream::doubao_chat_stream(cred, body).await.map_err(|e| ("upstream".to_string(), e))
         }
         Platform::Qoder => {
             let mut body = crate::protocol::qoder_chat_body(messages, system, model);

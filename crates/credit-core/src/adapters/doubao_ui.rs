@@ -18,9 +18,56 @@ const LOGIN_PAGE: &str = "https://www.doubao.com/";
 // 官方桌面端活动页用 UA 判定是否在豆包电脑版内；不带头会只显示“该活动仅支持在豆包电脑版参与”。
 // 仅用于访问同源官方页面，不伪造任何领取请求。
 const DESKTOP_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 SamanthaDoubaoWork/3.7.0";
+const HTTP_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 const BUDGET: Duration = Duration::from_secs(95);
 const HELP: &str = "请先在官方“免费用豆包工作”页面确认每日签到入口；未确认前不会提交领取。";
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// 豆包网页对话所需的同源会话材料。
+///
+/// Cookie 只在本进程内传给网关 HTTP 客户端，不返回 UI、不写日志、不落库；
+/// device_id / tea_uuid / fp / msToken 是网页请求的普通参数（不是凭据）。
+#[derive(Debug, Clone)]
+pub struct DoubaoWebSession {
+    pub cookie_header: String,
+    pub device_id: String,
+    pub web_id: String,
+    pub tea_uuid: String,
+    pub fp: String,
+    pub ms_token: String,
+}
+
+/// 从已登录的豆包专用配置中读取网页对话会话。
+///
+/// 只读 Cookie + localStorage；不点击页面、不提交签到、不修改账号数据。
+pub async fn web_session(key: &str) -> Result<DoubaoWebSession, PlatformError> {
+    validate_profile_key(key)?;
+    ensure_isolated_profile(key).await?;
+    let cred = cred_for_key(key);
+    let v = timeout(Duration::from_secs(45), drive(&cred, "web_session"))
+        .await
+        .map_err(|_| PlatformError::Local("读取豆包网页会话超时；请确认专用登录窗口仍已登录".into()))??;
+    let get = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let cookie_header = get("cookie");
+    let device_id = get("device_id");
+    let fp = get("fp");
+    if cookie_header.is_empty() || device_id.is_empty() || fp.is_empty() {
+        return Err(PlatformError::Local("豆包网页会话不完整；请打开专用窗口重新登录后再试".into()));
+    }
+    // 有 sessionid 不等于登录有效：游客态也会发 sessionid。必须问一次 passport，
+    // 否则网关会拿游客额度聊天，签到/深度思考却报“tourist reach limited”。
+    if !passport_valid(&cookie_header).await? {
+        return Err(PlatformError::Local("豆包网页登录已过期，请打开专用窗口重新扫码登录".into()));
+    }
+    Ok(DoubaoWebSession {
+        cookie_header,
+        device_id,
+        web_id: get("web_id"),
+        tea_uuid: get("tea_uuid"),
+        fp,
+        ms_token: get("ms_token"),
+    })
+}
 pub(crate) async fn run(cred: &Cred, action: &str) -> Result<Value, PlatformError> {
     if !matches!(action, "state" | "claim" | "quota") { return Err(PlatformError::Local("未知的豆包操作".into())); }
     let key = cred.meta.get("profileKey").and_then(Value::as_str);
@@ -52,7 +99,7 @@ pub(crate) async fn check_isolated_login(key: &str) -> Result<Value, PlatformErr
     validate_profile_key(key)?;
     ensure_isolated_profile(key).await?;
     let cred = cred_for_key(key);
-    timeout(Duration::from_secs(20), drive(&cred, "cookies"))
+    timeout(Duration::from_secs(20), drive(&cred, "validate"))
         .await.map_err(|_| PlatformError::Local("检查豆包登录超时；未提交领取".into()))?
 }
 
@@ -62,7 +109,7 @@ pub(crate) async fn check_isolated_login_if_open(key: &str) -> Result<Option<Val
     let profile = profile_for(&cred_for_key(key));
     let devtools = profile.join("DevToolsActivePort");
     let Some(url) = live_devtools(&devtools).await else { return Ok(None); };
-    Ok(Some(cookie_snapshot_url(&url).await?))
+    Ok(Some(validate_url(&url).await?))
 }
 
 /// 关闭这个账号的专用登录窗口。只发 Browser.close，不触碰系统浏览器。
@@ -156,6 +203,45 @@ fn has_doubao_session(cookies: &[Value]) -> bool {
     })
 }
 
+fn cookie_header(cookies: &[Value]) -> String {
+    let mut jar: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for c in cookies {
+        let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+        let value = c.get("value").and_then(Value::as_str).unwrap_or("");
+        let domain = c.get("domain").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        if name.is_empty() || value.is_empty() { continue; }
+        if domain != "doubao.com" && !domain.ends_with(".doubao.com") { continue; }
+        jar.insert(name.to_string(), value.to_string());
+    }
+    jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
+}
+
+async fn passport_valid(cookie: &str) -> Result<bool, PlatformError> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| PlatformError::Local(e.to_string()))?;
+    let info = client.get("https://www.doubao.com/passport/account/info")
+        .header("Cookie", cookie)
+        .header("User-Agent", HTTP_UA)
+        .header("Referer", PAGE)
+        .send().await
+        .map_err(|e| PlatformError::Local(format!("检查豆包登录状态失败：{e}")))?;
+    let status = info.status();
+    let info_text = info.text().await.unwrap_or_default();
+    let Ok(v) = serde_json::from_str::<Value>(&info_text) else {
+        // 非 JSON（登录页 HTML、网关错误页）不能当成“已登录”。
+        return Ok(false);
+    };
+    if !status.is_success() { return Ok(false); }
+    // 已登录响应一定带 data（用户资料）；只有 code=0 但没有 data 的响应也不可信。
+    if v.get("data").is_none() { return Ok(false); }
+    let expired = v.pointer("/data/name").and_then(Value::as_str) == Some("session_expired")
+        || v.pointer("/data/error_code").and_then(Value::as_i64) == Some(710012001)
+        || v.get("code").and_then(Value::as_i64) == Some(710012001);
+    Ok(!expired)
+}
+
 async fn cookie_snapshot(ws: &mut Socket, ids: &mut u32) -> Result<Value, PlatformError> {
     let r = cdp(ws, ids, None, "Storage.getCookies", json!({})).await?;
     let cookies = r.get("cookies").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -172,12 +258,23 @@ async fn cookie_snapshot(ws: &mut Socket, ids: &mut u32) -> Result<Value, Platfo
     }
 }
 
-async fn cookie_snapshot_url(url: &str) -> Result<Value, PlatformError> {
+async fn validate_url(url: &str) -> Result<Value, PlatformError> {
     let (mut ws, _) = connect_async(url).await.map_err(|e| PlatformError::Local(format!("无法连接豆包专用浏览器: {e}")))?;
     let mut ids = 0;
-    let r = cookie_snapshot(&mut ws, &mut ids).await;
+    let login = cookie_snapshot(&mut ws, &mut ids).await?;
+    if login.get("loggedIn").and_then(Value::as_bool) != Some(true) {
+        let _ = ws.close(None).await;
+        return Ok(login);
+    }
+    let all = cdp(&mut ws, &mut ids, None, "Storage.getCookies", json!({})).await?
+        .get("cookies").and_then(Value::as_array).cloned().unwrap_or_default();
+    let valid = passport_valid(&cookie_header(&all)).await?;
     let _ = ws.close(None).await;
-    r
+    Ok(if valid {
+        json!({"state":"已登录","loggedIn":true,"selectorVersion":3,"message":"豆包网页已登录"})
+    } else {
+        json!({"state":"需要登录","loggedIn":false,"selectorVersion":3,"message":"豆包网页登录已过期，请在这个专用窗口重新登录"})
+    })
 }
 async fn drive(cred: &Cred, action: &str) -> Result<Value, PlatformError> {
     let exe = chrome_candidates().into_iter().find(|p| p.is_file()).ok_or_else(|| PlatformError::Local("豆包需要本机 Chrome / Edge，可设 CREDIT_DOUBAO_CHROME 指定独立浏览器".into()))?;
@@ -251,6 +348,23 @@ async fn live_devtools(path: &std::path::Path) -> Option<String> {
         _ => None,
     }
 }
+async fn web_storage(ws: &mut Socket, ids: &mut u32, sid: &str) -> Result<Option<Value>, PlatformError> {
+    const JS: &str = r#"(() => {
+        const load = k => { try { return JSON.parse(localStorage.getItem(k) || "{}"); } catch (_) { return {}; } };
+        const w = load("samantha_web_web_id");
+        const t = load("__tea_cache_tokens_582478");
+        return JSON.stringify({
+            device_id: w.web_id || "",
+            tea_uuid: t.user_unique_id || "",
+            ms_token: localStorage.getItem("msToken") || ""
+        });
+    })()"#;
+    let r = cdp(ws, ids, Some(sid), "Runtime.evaluate", json!({"expression":JS,"returnByValue":true})).await?;
+    if r.get("exceptionDetails").is_some() { return Ok(None); }
+    let Some(text) = r.pointer("/result/value").and_then(Value::as_str) else { return Ok(None) };
+    Ok(serde_json::from_str::<Value>(text).ok())
+}
+
 async fn apply_desktop_ua(ws: &mut Socket, ids: &mut u32, sid: &str) -> Result<(), PlatformError> {
     cdp(ws, ids, Some(sid), "Network.enable", json!({})).await?;
     cdp(ws, ids, Some(sid), "Network.setUserAgentOverride", json!({
@@ -270,6 +384,73 @@ async fn drive_connected(ws_url: &str, action: &str, deadline: Instant, close_br
         if close_browser { let _ = cdp(&mut ws, &mut ids, None, "Browser.close", json!({})).await; }
         let _ = ws.close(None).await;
         return result;
+    }
+    if action == "validate" {
+        let login = cookie_snapshot(&mut ws, &mut ids).await?;
+        if login.get("loggedIn").and_then(Value::as_bool) != Some(true) {
+            if close_browser { let _ = cdp(&mut ws, &mut ids, None, "Browser.close", json!({})).await; }
+            let _ = ws.close(None).await;
+            return Ok(login);
+        }
+        let all = cdp(&mut ws, &mut ids, None, "Storage.getCookies", json!({})).await?
+            .get("cookies").and_then(Value::as_array).cloned().unwrap_or_default();
+        let valid = passport_valid(&cookie_header(&all)).await?;
+        if close_browser { let _ = cdp(&mut ws, &mut ids, None, "Browser.close", json!({})).await; }
+        let _ = ws.close(None).await;
+        return Ok(if valid {
+            json!({"state":"已登录","loggedIn":true,"selectorVersion":3,"message":"豆包网页已登录"})
+        } else {
+            json!({"state":"需要登录","loggedIn":false,"selectorVersion":3,"message":"豆包网页登录已过期，请在这个专用窗口重新登录"})
+        });
+    }
+    if action == "web_session" {
+        let login = cookie_snapshot(&mut ws, &mut ids).await?;
+        if login.get("loggedIn").and_then(Value::as_bool) != Some(true) {
+            if close_browser { let _ = cdp(&mut ws, &mut ids, None, "Browser.close", json!({})).await; }
+            let _ = ws.close(None).await;
+            return Err(PlatformError::Local("豆包网页未登录；请先在专用窗口完成登录".into()));
+        }
+        let t = cdp(&mut ws, &mut ids, None, "Target.createTarget", json!({"url":PAGE})).await?;
+        let tid = t.get("targetId").and_then(Value::as_str).ok_or_else(|| PlatformError::Local("无法创建豆包对话页".into()))?.to_string();
+        let s = cdp(&mut ws, &mut ids, None, "Target.attachToTarget", json!({"targetId":tid,"flatten":true})).await?;
+        let sid = s.get("sessionId").and_then(Value::as_str).ok_or_else(|| PlatformError::Local("无法连接豆包对话页".into()))?.to_string();
+        cdp(&mut ws, &mut ids, Some(&sid), "Page.enable", json!({})).await?;
+        let mut snap = json!({});
+        let wait_until = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < wait_until {
+            if let Ok(Some(v)) = web_storage(&mut ws, &mut ids, &sid).await {
+                if v.get("device_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                    snap = v;
+                    break;
+                }
+            }
+            sleep(Duration::from_millis(400)).await;
+        }
+        let all = cdp(&mut ws, &mut ids, None, "Storage.getCookies", json!({})).await?
+            .get("cookies").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut jar: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        for c in all {
+            let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+            let value = c.get("value").and_then(Value::as_str).unwrap_or("");
+            let domain = c.get("domain").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+            if name.is_empty() || value.is_empty() { continue; }
+            if domain != "doubao.com" && !domain.ends_with(".doubao.com") { continue; }
+            jar.insert(name.to_string(), value.to_string());
+        }
+        let cookie = jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+        let fp = jar.get("s_v_web_id").cloned().unwrap_or_default();
+        let device_id = snap.get("device_id").and_then(Value::as_str).unwrap_or("").to_string();
+        let tea_uuid = snap.get("tea_uuid").and_then(Value::as_str).unwrap_or("").to_string();
+        let ms_token = snap.get("ms_token").and_then(Value::as_str).unwrap_or("").to_string();
+        let out = json!({
+            "cookie": cookie, "fp": fp,
+            "device_id": device_id, "web_id": tea_uuid, "tea_uuid": tea_uuid,
+            "ms_token": ms_token,
+        });
+        let _ = cdp(&mut ws, &mut ids, None, "Target.closeTarget", json!({"targetId":tid})).await;
+        if close_browser { let _ = cdp(&mut ws, &mut ids, None, "Browser.close", json!({})).await; }
+        let _ = ws.close(None).await;
+        return Ok(out);
     }
     if action == "quota" {
         let login = cookie_snapshot(&mut ws, &mut ids).await?;

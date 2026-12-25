@@ -75,7 +75,6 @@ pub fn icon_image(provider: &str) -> Option<gpui_kit::Image> {
 }
 
 /// 网关平台通道清单（对齐 GW_PLATFORMS；chat 标注是否有对话通道）
-/// 豆包不在其中：目前只有网页签到/额度适配器，没有可用的 chat 上游协议。
 pub const GW_PLATFORMS: &[(&str, &str, bool)] = &[
     ("workbuddy",        "gw_workbuddy",         true),
     ("workbuddy-intl",   "gw_workbuddy_intl",    true),
@@ -84,6 +83,7 @@ pub const GW_PLATFORMS: &[(&str, &str, bool)] = &[
     ("trae-global",      "gw_trae_global",       true),
     ("zcode",            "gw_zcode",             true),
     ("minimax",          "gw_minimax",           true),
+    ("doubao",            "gw_doubao",            true),
     ("qoder",            "gw_qoder",             true),
     // codearts 双通道均已支持对话（网关 dispatch_once 有 CodeArts 分支，走
     // desktop/IDE 通道 + 会话池）；不再是「仅签到」。

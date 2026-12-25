@@ -4,7 +4,7 @@
 
 Rust 原生 GUI（`gpui_kit` 0.10），界面、业务、网关全部在同一进程内，Windows 上启动无控制台黑框、exe 自带图标。
 
-支持平台：**Trae / WorkBuddy / MiniMax / Qoder / ZCode / 华为云码道**。
+支持平台：**Trae / WorkBuddy / MiniMax / 豆包 / Qoder / ZCode / 华为云码道**。
 
 支持系统：**Windows 10/11 x64 · macOS 11+（Intel / Apple Silicon）· Linux x64（X11 / Wayland）**。
 
@@ -208,6 +208,7 @@ GET  /v1/platforms           平台清单与当前平台
 ### 特性
 
 - **平台切换**：下拉切换请求平台，切换时自动检测并拉起对应客户端
+- **豆包网页对话**：复用豆包专用浏览器登录态，走 `samantha` 流式通道，无需额外 API Key
 - **模型测试**：下拉选择模型 → 输入测试消息 → 显示回复与 Token 速率
 - **多账号容错**：同平台多账号自动轮换；请求失败自动 failover
 - **速率限制**：RPM 滑动窗口限速（0 = 不限）
