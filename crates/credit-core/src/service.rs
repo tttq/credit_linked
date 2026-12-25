@@ -800,7 +800,8 @@ impl Service {
             let _ = self.store.set_account_status(provider, uid, "ready", Some("豆包网页登录已确认"));
         }
         if st.checked {
-            return Ok(CheckinOutcome { provider: provider.into(), uid: uid.into(), status: "already".into(), amount: None,
+            // 已领取也要把今日奖励额落库，本地签到账本/账号路由才能显示真实额度。
+            return Ok(CheckinOutcome { provider: provider.into(), uid: uid.into(), status: "already".into(), amount: st.reward_amount,
                 message: if provider == "trae" { Some("今日已签到（9095）".into()) } else { None } });
         }
         let receipt = adapter.claim(cred, &st).await;

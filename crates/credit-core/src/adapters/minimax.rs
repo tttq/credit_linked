@@ -366,6 +366,13 @@ fn data_object(v: &Value) -> Result<&Value, PlatformError> {
 fn number(d: &Value, key: &str) -> Option<f64> {
     d.get(key).and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok()))).filter(|x| x.is_finite())
 }
+/// 今日签到奖励：面板 days 里 is_today 那天的 points（部分账号还有 bonus_points）。
+fn today_points(d: &Value) -> Option<f64> {
+    d.get("days")?.as_array()?.iter()
+        .find(|day| day.get("is_today").and_then(Value::as_bool) == Some(true))
+        .and_then(|day| number(day, "points").or_else(|| number(day, "bonus_points")))
+}
+
 fn valid_panel(d: &Value) -> Result<i64, PlatformError> {
     let bad = || PlatformError::Format("MiniMax: invalid sign-in panel".into());
     let scene=number(d, "scene").ok_or_else(bad)?; if scene.fract() != 0.0 || !(0.0..=4.0).contains(&scene) { return Err(bad()); }
@@ -416,15 +423,15 @@ impl Adapter for MiniMaxAdapter {
             checked: st == 3,
             claimable: st == 2 && open,
             requires_manual: Some(false),
+            reward_amount: today_points(panel),
             raw: panel.clone(),
-            ..Default::default()
         })
     }
 
     /// 领取签到：claim_result 1=成功 2=今日已领，其余按 pending 处理
     async fn claim(&self, c: &Cred, st: &CheckinState) -> Result<Receipt, PlatformError> {
         if st.checked {
-            return Ok(Receipt { status: "already".into(), amount: None, message: Some("今日已领取".into()) });
+            return Ok(Receipt { status: "already".into(), amount: st.reward_amount, message: Some("今日已领取".into()) });
         }
         if !st.claimable {
             let scene = st.raw.get("scene").and_then(Value::as_i64).unwrap_or(-1);
@@ -455,7 +462,7 @@ impl Adapter for MiniMaxAdapter {
         let Some(r)=number(d,"claim_result") else { return Ok(Receipt { status:"needs-action".into(), amount:None, message:Some("MiniMax 尚未返回可确认的领取回执，请查看官方签到面板，勿重复领取".into()) }); };
         match r as i64 {
             1 => Ok(Receipt { status:"success".into(), amount:number(d,"points"), message:None }),
-            2 => Ok(Receipt { status:"already".into(), amount:None, message:Some("今日已领过".into()) }),
+            2 => Ok(Receipt { status:"already".into(), amount:number(d,"points"), message:Some("今日已领过".into()) }),
             _ => Ok(Receipt { status:"needs-action".into(), amount:None, message:Some("MiniMax 未确认领取结果，请查看当日签到面板，勿重复领取".into()) }),
         }
     }

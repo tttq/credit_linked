@@ -416,11 +416,41 @@ impl AppView {
                                     let active =
                                         a.get("active").and_then(|x| x.as_bool()).unwrap_or(false);
                                     let remaining = a.get("remaining").and_then(|x| x.as_f64());
+                                    // 路由页优先展示本机签到账本：平台余额接口不可用时，
+                                    // 仍能按真实签到结果选号；余额只作为辅助信息。
+                                    let cq = a.get("checkinQuota").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                    let ct = a.get("checkinToday").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                    let cdays = a.get("checkinDays").and_then(|x| x.as_i64()).unwrap_or(0);
                                     let bal = remaining
                                         .map(|r| {
                                             format!("{}{}", t("balance"), crate::i18n::fmt_num(r))
                                         })
                                         .unwrap_or_default();
+                                    let (primary, secondary) = if cdays > 0 {
+                                        let mut p = if cq > 0.0 {
+                                            format!(
+                                                " · {} {}",
+                                                t("checkin_quota_label"),
+                                                crate::i18n::fmt_num(cq)
+                                            )
+                                        } else {
+                                            format!(
+                                                " · {}",
+                                                tf("checkin_days_label", &[("n", cdays.to_string())])
+                                            )
+                                        };
+                                        if ct > 0.0 {
+                                            p.push_str(&format!(
+                                                " · {} +{}",
+                                                t("checkin_today_label"),
+                                                crate::i18n::fmt_num(ct)
+                                            ));
+                                        }
+                                        let s = if remaining.is_some() { bal.clone() } else { String::new() };
+                                        (p, s)
+                                    } else {
+                                        (bal, String::new())
+                                    };
                                     let failed =
                                         a.get("status").and_then(|x| x.as_str()) == Some("failed");
                                     let r2 = r#ref.clone();
@@ -462,9 +492,21 @@ impl AppView {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .overflow_hidden()
-                                                .truncate()
-                                                .text_size(px(12.5))
-                                                .child(format!("{name}{bal}")),
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(12.5))
+                                                        .child(format!("{name}{primary}")),
+                                                )
+                                                .when(!secondary.is_empty(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(px(10.5))
+                                                            .text_color(rgb(subtle()))
+                                                            .child(secondary),
+                                                    )
+                                                }),
                                         )
                                         .when(failed, |el| {
                                             el.child(

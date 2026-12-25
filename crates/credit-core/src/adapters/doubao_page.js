@@ -18,7 +18,8 @@ if (/仅支持在豆包电脑版|仅限电脑版|仅限.*客户端参与|请使�
 if (!card) {
   return {state: /每日签到/.test(body) ? "加载中" : "未知", loggedIn: true, message: "未找到“每日签到”卡片；未提交领取"};
 }
-const rewardText = clean(card.querySelector('[class*="reward"]')?.innerText);
+// 已领取时组件把奖励文案收进勾选块，[class*=reward] 子节点可能读不到；直接读整张卡。
+const rewardText = clean(card.innerText);
 const pm = rewardText.match(/(\d[\d,]*)\s*额度/);
 const points = pm ? Number(pm[1].replace(/,/g, "")) : undefined;
 const rewarded = !!card.querySelector('[class*="rewarded"]');

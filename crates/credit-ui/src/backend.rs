@@ -313,9 +313,10 @@ pub async fn login_poll(session_id: String) -> Result<serde_json::Value, String>
             let _ = s.store.update_account_expires(&c.provider, &c.uid, Some(exp));
         }
         if c.provider == "doubao" {
-            // 核心层只有在真实读到专用窗口的网页会话后才返回 ready，这里不再重复开浏览器。
-            let _ = s.store.set_account_status(&c.provider, &c.uid, "no-activity",
-                Some("豆包网页登录已确认；每日签到仅在豆包电脑版开放，网页端可查询额度"));
+            // 登录成功后就是可签到状态；签到适配器会按电脑版活动页读卡片并真实点击，
+            // 不能再写成 no-activity（旧文案会把刚登录的账号直接降级成“无活动”）。
+            let _ = s.store.set_account_status(&c.provider, &c.uid, "ready",
+                Some("豆包网页登录已确认，可直接签到"));
         }
         v["account"] = serde_json::json!({ "provider": c.provider, "uid": c.uid, "name": c.name });
     }
@@ -1143,6 +1144,9 @@ pub async fn gateway_accounts() -> Result<serde_json::Value, String> {
     let full = s.store.list_accounts_full().unwrap_or_default();
     let rows = s.store.list_accounts().map_err(|e| e.to_string())?;
     let chosen = s.store.get_setting("gw_account", "").unwrap_or_default();
+    // 账号路由优先用本地签到账本：平台余额接口经常受限/返 Broken，而签到结果是本机
+    // 真实发生过的奖励。按天去重，避免连点产生的多条 already 把额度算多份。
+    let ledger = s.store.checkin_ledger(&credit_core::adapters::day_cn()).unwrap_or_default();
     let accounts: Vec<serde_json::Value> = rows.into_iter()
         .filter(|(prov, _, _, _, _)| prov == provider)
         .map(|(prov, uid, name, _, _)| {
@@ -1151,10 +1155,14 @@ pub async fn gateway_accounts() -> Result<serde_json::Value, String> {
                 r.quota.as_ref().and_then(|q| serde_json::from_str(q).ok())
             });
             let remaining = quota.as_ref().and_then(|q| q.get("remaining").and_then(|v| v.as_f64()));
+            let book = ledger.get(&format!("{prov}:{uid}")).cloned().unwrap_or_default();
             serde_json::json!({
                 "ref": format!("{prov}:{uid}"), "provider": prov, "uid": uid,
                 "name": name, "status": row.map(|r| r.status.as_str()).unwrap_or(""),
                 "remaining": remaining,
+                "checkinQuota": book.total,
+                "checkinToday": book.today,
+                "checkinDays": book.days,
                 "active": chosen == format!("{prov}:{uid}"),
             })
         }).collect();

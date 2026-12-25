@@ -1,6 +1,7 @@
 //! SQLite 存储（对齐原版 schema）：accounts/history/settings；WAL；BEGIN IMMEDIATE。
 
 use rusqlite::Connection;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -269,6 +270,36 @@ pub fn list_accounts_full(&self) -> anyhow::Result<Vec<AccountRow>> {
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+/// 本地签到账本：按 (account_id, cycle) 去重后汇总。
+/// 同一天可能有多条 success/already（连点/补跑），额度只算一次；缺金额的旧记录按 0 计。
+pub fn checkin_ledger(&self, cycle: &str) -> anyhow::Result<HashMap<String, CheckinLedger>> {
+    let conn = self.conn.lock().unwrap();
+    let mut stmt = conn.prepare(
+        "SELECT account_id,
+                COALESCE(SUM(day_amount), 0) AS total,
+                COALESCE(MAX(CASE WHEN cycle = ?1 THEN day_amount END), 0) AS today,
+                COUNT(*) AS days
+         FROM (
+             SELECT account_id, cycle, COALESCE(MAX(amount), 0) AS day_amount
+             FROM history
+             WHERE status IN ('success', 'already')
+             GROUP BY account_id, cycle
+         )
+         GROUP BY account_id",
+    )?;
+    let rows = stmt.query_map([cycle], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            CheckinLedger {
+                total: r.get::<_, f64>(1)?,
+                today: r.get::<_, f64>(2)?,
+                days: r.get::<_, i64>(3)?,
+            },
+        ))
+    })?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
 /// 最近历史（UI 展示用）。
 pub fn list_history(&self, limit: i64) -> anyhow::Result<Vec<HistoryRow>> {
     let conn = self.conn.lock().unwrap();
@@ -470,6 +501,17 @@ pub struct AccountRow {
     pub quota: Option<String>,
 }
 
+/// 本地签到账本（账号路由/额度展示用）：按自然日去重，避免重复记录把额度累加多份。
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct CheckinLedger {
+    /// 累计签到奖励（每个 cycle 只取当天最大金额）
+    pub total: f64,
+    /// 今日签到奖励
+    pub today: f64,
+    /// 有签到记录的天数
+    pub days: i64,
+}
+
 /// 签到历史行（UI 展示用）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct HistoryRow {
@@ -481,4 +523,32 @@ pub struct HistoryRow {
     pub amount: Option<f64>,
     pub message: Option<String>,
     pub at: String,
+}
+
+#[cfg(test)]
+mod ledger_tests {
+    use super::*;
+
+    #[test]
+    fn checkin_ledger_dedupes_duplicate_days_and_keeps_amount() {
+        let path = std::env::temp_dir().join(format!("credit-ledger-{}.sqlite", uuid::Uuid::new_v4()));
+        let store = Store::open(&path).unwrap();
+        store.record_history("minimax", "u1", "n", "2026-12-24", "success", Some(1000.0), None, "2026-12-24T09:00:00+08:00").unwrap();
+        store.record_history("minimax", "u1", "n", "2026-12-25", "success", Some(400.0), None, "2026-12-25T09:00:00+08:00").unwrap();
+        // 同一天连点产生的第二条 already：金额不能重复累加。
+        store.record_history("minimax", "u1", "n", "2026-12-25", "already", Some(400.0), None, "2026-12-25T10:00:00+08:00").unwrap();
+        // 旧数据没有金额：仍算签到天数，但额度为 0。
+        store.record_history("trae", "u2", "n", "2026-12-25", "already", None, None, "2026-12-25T09:00:00+08:00").unwrap();
+
+        let map = store.checkin_ledger("2026-12-25").unwrap();
+        let m = map.get("minimax:u1").unwrap();
+        assert_eq!(m.total, 1400.0);
+        assert_eq!(m.today, 400.0);
+        assert_eq!(m.days, 2);
+        let t = map.get("trae:u2").unwrap();
+        assert_eq!(t.total, 0.0);
+        assert_eq!(t.today, 0.0);
+        assert_eq!(t.days, 1);
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -214,7 +214,7 @@ impl AppView {
                                     a.get("uid").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                                 )).unwrap_or_default();
                                 if provider == "doubao" {
-                                    v.toast("豆包网页登录已确认；每日签到需在豆包电脑版完成，网页端可查询额度", cx);
+                                    v.toast("豆包登录成功，可直接签到", cx);
                                 } else { v.toast(tf("login_ok_toast", &[("n", name)]), cx); }
                                 if provider != "doubao" && !prov2.is_empty() {
                                     cx.spawn(async move |this, cx| {
@@ -464,20 +464,42 @@ impl AppView {
     }
 
     pub fn pick_account(&mut self, account_ref: String, cx: &mut Context<Self>) {
-        let ref_parse = account_ref.clone();
+        // 切号提示直接用路由页已有的「本地签到账本」，不再临时打平台余额接口：
+        // MiniMax 等平台额度接口经常返回 Broken，实时刷新会让切号提示变空/变慢。
+        let info = self.gw_accounts.as_ref()
+            .and_then(|d| d.get("accounts"))
+            .and_then(|a| a.as_array())
+            .and_then(|a| a.iter().find(|x| x.get("ref").and_then(|r| r.as_str()) == Some(account_ref.as_str())))
+            .cloned();
         cx.spawn(async move |this, cx| {
             let r = backend::bg(async move { backend::gateway_switch_account(Some(account_ref)).await })
                 .await.unwrap_or_else(|_| Err("task aborted".into()));
-            let mut verify = String::new();
-            if r.is_ok() {
-                let mut it = ref_parse.splitn(2, ':');
-                let (prov, uid) = (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string());
-                if let Ok(Ok(q)) = backend::bg(async move { backend::quota_refresh(prov, uid).await }).await {
-                    if let Some(rem) = q.get("remaining").and_then(|x| x.as_f64()) {
-                        verify = format!("{}{}", t("balance"), crate::i18n::fmt_num(rem));
+            let verify = if r.is_ok() {
+                info.as_ref().map(|a| {
+                    let cdays = a.get("checkinDays").and_then(|x| x.as_i64()).unwrap_or(0);
+                    let cq = a.get("checkinQuota").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let ct = a.get("checkinToday").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let remaining = a.get("remaining").and_then(|x| x.as_f64());
+                    if cdays > 0 {
+                        let mut s = if cq > 0.0 {
+                            format!("{}{}", t("checkin_quota_label"), crate::i18n::fmt_num(cq))
+                        } else {
+                            tf("checkin_days_label", &[("n", cdays.to_string())])
+                        };
+                        if ct > 0.0 {
+                            s.push_str(&format!(" · {}+{}", t("checkin_today_label"), crate::i18n::fmt_num(ct)));
+                        }
+                        if let Some(rem) = remaining {
+                            s.push_str(&format!(" · {}{}", t("balance").trim_start_matches(" · "), crate::i18n::fmt_num(rem)));
+                        }
+                        s
+                    } else {
+                        remaining.map(|r| format!("{}{}", t("balance"), crate::i18n::fmt_num(r))).unwrap_or_default()
                     }
-                }
-            }
+                }).unwrap_or_default()
+            } else {
+                String::new()
+            };
             this.update(cx, |v, cx| {
                 match r {
                     Ok(_) => { 

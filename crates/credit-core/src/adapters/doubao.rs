@@ -32,7 +32,9 @@ impl Adapter for DoubaoAdapter {
             reward_amount: r.get("points").and_then(Value::as_f64), raw: r })
     }
     async fn claim(&self, c: &Cred, st: &CheckinState) -> Result<Receipt, PlatformError> {
-        if st.checked { return Ok(Receipt { status: "already".into(), amount: None, message: None }); }
+        // 已领取也要带上今日奖励额，供本地签到账本累计；否则 already 记录金额为空，
+        // 账号路由只能显示 0，用户会误以为没有签到额度。
+        if st.checked { return Ok(Receipt { status: "already".into(), amount: st.reward_amount, message: None }); }
         if !st.claimable {
             let state = st.raw.get("state").and_then(Value::as_str).unwrap_or("");
             let message = st.raw.get("message").and_then(Value::as_str).map(str::to_owned);
@@ -49,7 +51,8 @@ impl Adapter for DoubaoAdapter {
             Some("签到成功" | "领取成功") => Ok(Receipt { status: "success".into(),
                 amount: r.get("points").and_then(Value::as_f64),
                 message: Some(r.get("message").and_then(Value::as_str).unwrap_or("官方每日签到已成功").to_string()) }),
-            Some("今日已领") => Ok(Receipt { status: "already".into(), amount: None, message: None }),
+            Some("今日已领") => Ok(Receipt { status: "already".into(),
+                amount: r.get("points").and_then(Value::as_f64), message: None }),
             _ => Ok(Receipt { status: "needs-action".into(), amount: None, message: r.get("message").and_then(Value::as_str).map(str::to_owned).or_else(|| Some("已尝试点击，但未确认领取结果。请查看官方客户端，不要重复点击".into())) }),
         }
     }
