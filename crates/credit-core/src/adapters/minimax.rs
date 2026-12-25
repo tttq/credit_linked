@@ -1,7 +1,7 @@
 //! MiniMax Code 适配器（OAuth2 Device Code + PKCE）。
 //! device/code、token、/minimax-cloud/api/v1/signin/{status,claim}、
 //! /matrix/api/v1/commerce/get_membership_info、profile。
-//! 恒定后缀 ?timezone_offset=28800&is_desktop=1&client=desktop。
+//! 签到走 Code 桌面端的签名接口；OAuth 设备码/续期保留独立实现。
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
@@ -10,15 +10,15 @@ use sha2::{Digest, Sha256};
 
 use crate::adapters::*;
 use crate::error::PlatformError;
-use crate::net::http::platform_fetch;
-use reqwest::Method;
 
 /// OAuth2 Device Authorization 端点（发起设备码登录）
 pub const DEVICE_CODE_URL: &str = "https://account.minimax.cn/oauth2/device/code";
 /// OAuth2 token 端点（设备码轮询与 refresh_token 续期共用）
 pub const TOKEN_URL: &str = "https://account.minimax.cn/oauth2/token";
-/// 业务 API host（签到/额度/profile）
+/// 旧 OAuth CLI 业务域（保留供 OAuth 兼容调用，不用于桌面签到）。
 pub const AGENT_BASE: &str = "https://agent.minimax.cn";
+/// Code 桌面端业务域，与 CLI 的 agent 域不是同一个接口族。
+pub const DESKTOP_BASE: &str = "https://code.minimax.cn";
 /// 公共 OAuth client_id（本机 CLI 同款）
 pub const CLIENT_ID: &str = "mcode-public";
 /// 业务请求恒定 query 后缀（时区偏移/桌面端标识）
@@ -230,18 +230,148 @@ pub async fn poll_device_login(st: &MiniStart) -> Result<MiniPoll, PlatformError
     }
 }
 
-async fn api_get(c: &Cred, path: &str) -> Result<Value, PlatformError> {
-    let hs = [("Authorization".to_string(), format!("Bearer {}", c.token)),
-        ("Content-Type".to_string(), "application/json".to_string())];
-    let hs: Vec<(&str, String)> = hs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    platform_fetch(&format!("{AGENT_BASE}{path}"), Method::GET, None, &hs).await
+fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+fn hex_str(bytes: &[u8]) -> String { hex(bytes) }
+
+/// The renderer passes -60 * getTimezoneOffset() (east positive).
+#[cfg(unix)]
+fn timezone_offset_secs() -> Option<String> {
+    #[repr(C)]
+    struct Tz { minutes_west: std::os::raw::c_int, is_dst: std::os::raw::c_int, _rest: [std::os::raw::c_int; 40] }
+    extern "C" { fn tzset(); fn localtime_r(t: *const i64, out: *mut Tz) -> *mut Tz; }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    let now = i64::try_from(now).ok()?;
+    let now_ptr: *const i64 = &now;
+    unsafe { tzset(); }
+    let mut zone = Tz { minutes_west: 0, is_dst: 0, _rest: [0; 40] };
+    let ok = unsafe { !localtime_r(now_ptr, &mut zone).is_null() };
+    let minutes = -i64::from(zone.minutes_west);
+    (ok && (-19 * 12 * 60..=22 * 60).contains(&minutes)).then(|| minutes.to_string())
 }
 
-async fn api_post(c: &Cred, path: &str, body: Option<Value>) -> Result<Value, PlatformError> {
-    let hs = [("Authorization".to_string(), format!("Bearer {}", c.token)),
-        ("Content-Type".to_string(), "application/json".to_string())];
-    let hs: Vec<(&str, String)> = hs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    platform_fetch(&format!("{AGENT_BASE}{path}"), Method::POST, body, &hs).await
+#[cfg(not(unix))]
+fn timezone_offset_secs() -> Option<String> { None }
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// 当前已安装的 Code 3.1.30 renderer 的桌面请求流。
+/// query 的顺序参与 yy 签名；不要把原 URL 或未编码 query 直接拿来签名。
+fn desktop_url_and_yy(path: &str, body: &str, ms: i64, fixed_device: Option<&str>) -> Result<(String, String), PlatformError> {
+    let uuid = ContextId::uuid();
+    let device = fixed_device.filter(|s| !s.is_empty()).map(str::to_owned)
+        .or_else(crate::adapters::minimax_local::local_device_id)
+        .unwrap_or_else(|| ContextId::hex()[..8].to_owned());
+    let offset = timezone_offset_secs().ok_or_else(|| PlatformError::Local("无法确定本地时区偏移".into()))?;
+    // Local UTC+8 numeric offset: compute in window style without a globals-dependent timezone crate.
+    // App is distributed chiefly for CN desktop; a non-CN region can pass a real regional profile.
+    let params: Vec<(&str, String)> = vec![
+        ("device_platform", "web".into()), ("biz_id", "3".into()), ("app_id", "3001".into()),
+        ("version_code", "22201".into()), ("unix", ms.to_string()), ("timezone_offset", offset),
+        ("is_desktop", "1".into()), ("desktop_version", "3.1.30".into()), ("sys_language", "zh".into()),
+        ("lang", "zh".into()), ("uuid", uuid), ("device_id", device),
+        ("browser_name", "Chrome".into()), ("device_memory", "32".into()), ("cpu_core_num", "20".into()),
+        ("browser_language", "zh-CN".into()), ("browser_platform", "MacIntel".into()), ("user_id", "0".into()),
+        ("timezone_id", "Asia/Shanghai".into()),
+        ("screen_width", "2560".into()), ("screen_height", "1600".into()), ("client", "desktop".into()),
+    ];
+    let url = format!("{DESKTOP_BASE}{path}?{}", params.iter().map(|(k,v)| format!("{k}={v}")).collect::<Vec<_>>().join("&"));
+    let yy = format!("{}_{}_{}ooui", crate::adapters::trae::urlencoding_lite(&url), if body.is_empty() { "{}" } else { body }, hex(&md5::compute(ms.to_string()).0));
+    Ok((url, hex(&md5::compute(yy).0)))
+}
+
+/// Signed desktop transport gives Result.data as JSON text; decode exactly once.
+async fn desk_fetch_raw(url: &str, body: Option<Value>, headers: &[(String, String)]) -> Result<Value, PlatformError> {
+    let method = if headers.iter().any(|(k,_)| k.eq_ignore_ascii_case("x-signature")) && body.is_none() && url.contains("/v1/signin/status") { reqwest::Method::GET } else { reqwest::Method::POST };
+    let mut req=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(15)).build().map_err(|e|PlatformError::Network(e.to_string()))?.request(method,url);
+    for (k,v) in headers { req=req.header(k.as_str(),v.as_str()); }
+    if let Some(body)=body { req=req.json(&body); }
+    let r=req.send().await.map_err(|e|PlatformError::Network(e.to_string()))?;
+    let status=r.status();
+    match status.as_u16() { 401=>return Err(PlatformError::Auth), 429=>return Err(PlatformError::Rate), 403=>return Err(PlatformError::Forbidden), _=>{} }
+    let bytes=r.bytes().await.map_err(|e|PlatformError::Network(e.to_string()))?;
+    let mut v:Value=serde_json::from_slice(&bytes).map_err(|e|PlatformError::Format(format!("MiniMax transport JSON: {e}")))?;
+    if let Some(s)=v.get("data").and_then(Value::as_str) {
+       let d:Value=serde_json::from_str(s).map_err(|e|PlatformError::Format(format!("MiniMax transport body: {e}")))?;
+       if !status.is_success() { return Err(PlatformError::business_of(&v)); }
+       v=json!({"Result":{"data":d,"base_resp":v.get("base_resp").cloned().unwrap_or(Value::Null),"code":v.get("code").cloned().unwrap_or(Value::Null),"msg":v.get("msg").cloned().unwrap_or(Value::Null)}});
+    } else if let Some(d)=v.get("data").filter(|x|x.is_object()) {
+       if !status.is_success() { return Err(PlatformError::business_of(&v)); }
+       v=json!({"Result":{"data":d,"base_resp":v.get("base_resp").cloned().unwrap_or(Value::Null),"code":v.get("code").cloned().unwrap_or(Value::Null),"msg":v.get("msg").cloned().unwrap_or(Value::Null)}});
+    } else if !status.is_success() { return Err(PlatformError::business_of(&v)); }
+    Ok(v)
+}
+
+/// Digest-only helper used by protocol tests.
+struct ContextId;
+impl ContextId {
+    fn uuid() -> String {
+        // localStorage 的 uuid 是客户端随机 uuid v4，与 server 下发的设备号不同。
+        use rand::RngCore as _;
+        let mut b = [0u8; 16]; rand::rngs::OsRng.fill_bytes(&mut b);
+        b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+        let s = hex(&b); format!("{}-{}-{}-{}-{}", &s[0..8], &s[8..12], &s[12..16], &s[16..20], &s[20..32])
+    }
+
+    #[allow(dead_code)]
+    fn hex() -> String {
+        use rand::RngCore;
+        let mut b = [0u8; 16]; rand::thread_rng().fill_bytes(&mut b); hex(&b)
+    }
+}
+
+async fn desktop_request(c: &Cred, path: &str, body: &str, ms: i64) -> Result<Value, PlatformError> {
+    desktop_request_with_token(c, &c.token, path, body, ms).await
+}
+
+async fn desktop_request_with_token(c: &Cred, bearer: &str, path: &str, body: &str, ms: i64) -> Result<Value, PlatformError> {
+    let (url, yy) = desktop_url_and_yy(path, body, ms, c.meta.get("deviceId").and_then(Value::as_str))?;
+    let sec = ms.div_euclid(1000).to_string();
+    let sig_input = format!("{sec}I*7Cf%WZ#S&%1RlZJ&C2{body}");
+    let sig = hex(&md5::compute(sig_input).0);
+    let hs = [("Authorization".to_string(), format!("Bearer {bearer}")),
+        ("Content-Type".to_string(), "application/json".to_string()), ("Accept".into(), "application/json".into()), ("x-timestamp".into(), sec),
+        ("x-signature".into(), sig), ("yy".into(), yy)];
+    // Status has no body. Empty string is not JSON and must remain unset on the wire.
+    let payload = if body.is_empty() { None } else { Some(serde_json::from_str::<Value>(body).map_err(|e| PlatformError::Format(e.to_string()))?) };
+    let raw = desk_fetch_raw(&url, payload, &hs).await?;
+    if let Some(mut d)=raw.get("data").cloned().filter(|d| d.is_object()) {
+        if raw.pointer("/base_resp/status_code").and_then(Value::as_i64)!=Some(0) { return Err(PlatformError::business_of(&raw)); }
+        if let Some(m)=d.as_object_mut() { m.entry("base_resp").or_insert_with(|| raw.get("base_resp").cloned().unwrap_or_else(|| json!({"status_code":0}))); }
+        return Ok(d);
+    }
+    let unwrapped=raw.get("Result").filter(|r| r.is_object()).cloned().unwrap_or(raw);
+    serde_json::from_value(unwrapped).map_err(|e| PlatformError::Format(format!("MiniMax response envelope: {e}")))
+
+}
+
+fn data_object(v: &Value) -> Result<&Value, PlatformError> {
+    // SDK interceptors can already have returned the transport Result body.
+    let body = v.get("Result").filter(|r| r.is_object()).unwrap_or(v);
+    let status = body.pointer("/base_resp/status_code").and_then(Value::as_i64);
+    if status != Some(0) { return Err(PlatformError::business_of(body)); }
+    body.get("data").filter(|d| d.is_object()).ok_or_else(|| PlatformError::Format("MiniMax: signing response data missing".into()))
+}
+
+// Current signed desktop replies may return numeric display codes as decimal strings.
+fn number(d: &Value, key: &str) -> Option<f64> {
+    d.get(key).and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok()))).filter(|x| x.is_finite())
+}
+fn valid_panel(d: &Value) -> Result<i64, PlatformError> {
+    let bad = || PlatformError::Format("MiniMax: invalid sign-in panel".into());
+    let scene=number(d, "scene").ok_or_else(bad)?; if scene.fract() != 0.0 || !(0.0..=4.0).contains(&scene) { return Err(bad()); }
+    let days = d.get("days").and_then(Value::as_array).filter(|a| a.len() == 7).ok_or_else(bad)?;
+    let mut nums = 0u8; let mut today = 0;
+    for item in days {
+        let n = number(item, "day_no").filter(|n| n.fract() == 0.0 && (1.0..=7.0).contains(n)).ok_or_else(bad)? as i64;
+        nums |= 1 << (n - 1);
+        for key in ["points", "bonus_points"] { if item.get(key).is_some() { if number(item,key).filter(|x| *x >= 0.0).is_none() { return Err(bad()); } } }
+        let state=number(item, "status").ok_or_else(bad)?; if state.fract() != 0.0 || !(1.0..=4.0).contains(&state) { return Err(bad()); }
+        if item.get("is_today").and_then(Value::as_bool).ok_or_else(bad)? { today += 1; }
+    }
+    if nums != 127 || today != 1 { return Err(bad()); }
+    days.iter().find(|d| d.get("is_today").and_then(Value::as_bool) == Some(true)).and_then(|v| number(v, "status")).map(|v| v as i64).ok_or_else(bad)
 }
 
 /// MiniMax Code 适配器（agent.minimax.cn 业务 API）
@@ -253,25 +383,20 @@ impl Adapter for MiniMaxAdapter {
 
     /// 校验 token：GET profile；base_resp.status_code!=0 → 业务错误
     async fn verify(&self, c: &Cred) -> Result<Value, PlatformError> {
-        let v = api_get(c, "/matrix/api/v1/user/profile").await?;
-        let d = v;
-        let status = d.get("base_resp").and_then(|b| b.get("status_code")).and_then(|s| s.as_i64());
-        if status != Some(0) {
-            return Err(PlatformError::business_of(&d));
-        }
-        Ok(d.get("data").cloned().unwrap_or(d.clone()))
+        let v = self.state(c).await?.raw;
+        if v.is_object() { return Ok(v); }
+        let v = desktop_request(c, "/matrix/api/v1/user/profile", "", now_ms()).await?;
+        Ok(data_object(&v)?.clone())
     }
 
     /// 查签到状态：取 data.days 中 is_today 那天的记录作为 raw
     async fn state(&self, c: &Cred) -> Result<CheckinState, PlatformError> {
-        let v = api_get(c, &format!("/minimax-cloud/api/v1/signin/status{SUFFIX}")).await?;
-        let status = v.get("base_resp").and_then(|b| b.get("status_code")).and_then(|s| s.as_i64());
-        if status != Some(0) { return Err(PlatformError::business_of(&v)); }
-        let days = v.pointer("/data/days").and_then(|d| d.as_array()).cloned().unwrap_or_default();
-        let today = days.iter().find(|d| d.get("is_today").and_then(|t| t.as_bool()).unwrap_or(false)).cloned().unwrap_or(Value::Null);
-        let st = today.get("status").and_then(|s| s.as_i64()).unwrap_or(0);
+        let v = desktop_request(c, "/minimax-cloud/api/v1/signin/status", "", now_ms()).await;
+        let v = v?;
+        let panel = data_object(&v)?;
+        let st = valid_panel(panel)?;
         // 2=可领 3=已签
-        Ok(CheckinState { checked: st == 3, claimable: st == 2, raw: today, ..Default::default() })
+        Ok(CheckinState { checked: st == 3, claimable: st == 2, raw: panel.clone(), ..Default::default() })
     }
 
     /// 领取签到：claim_result 1=成功 2=今日已领，其余按 pending 处理
@@ -282,22 +407,33 @@ impl Adapter for MiniMaxAdapter {
         if !st.claimable {
             return Ok(Receipt { status: "no-activity".into(), amount: None, message: Some("当前暂无可领取的签到活动（该平台此刻没有可领奖励，或今日已领完）".into()) });
         }
-        let v = api_post(c, &format!("/minimax-cloud/api/v1/signin/claim{SUFFIX}"), None).await?;
-        let status = v.get("base_resp").and_then(|b| b.get("status_code")).and_then(|s| s.as_i64());
-        if status != Some(0) { return Err(PlatformError::business_of(&v)); }
-        let r = v.get("data").and_then(|d| d.get("claim_result")).and_then(|r| r.as_i64()).unwrap_or(0);
-        Ok(match r {
-            1 => Receipt { status: "success".into(), amount: v.pointer("/data/points").and_then(|p| p.as_f64()), message: None },
-            2 => Receipt { status: "already".into(), amount: None, message: Some("今日已领过".into()) },
-            _ => Receipt { status: "pending".into(), amount: None, message: Some(format!("claim_result={r}")) },
-        })
+        // 桌面客户端发送真正空的 JSON 对象，不能把“没有数据”编码成请求 token。
+        // 只接受 from state 的服务端面板；不要从历史缓存伪造可领取状态。
+        valid_panel(&st.raw)?;
+        // The Code main process takes the native process lease instead of a possibly
+        // stale file token. Do not fall back to another account on mismatch.
+        let bearer = crate::adapters::minimax_local::local_bearer_for(c).unwrap_or_else(|| c.token.clone());
+        let v = desktop_request_with_token(c, &bearer, "/minimax-cloud/api/v1/signin/claim", "{}", now_ms()).await?;
+        let d = data_object(&v)?;
+        let bad = || PlatformError::Format("MiniMax: invalid claim response".into());
+        let id_ok = d.get("claim_id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+        let day_ok = d.get("day_no").and_then(Value::as_i64).is_some_and(|n| (1..=7).contains(&n));
+        let expire_ok = d.get("expire_at_ms").and_then(Value::as_f64).is_some_and(|n| n.is_finite());
+        if d.get("points").and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0).is_none() { return Err(bad()); }
+        if !id_ok || !day_ok || !expire_ok { return Err(bad()); }
+        valid_panel(d.get("panel").ok_or_else(bad)?)?;
+        let Some(r)=number(d,"claim_result") else { return Ok(Receipt { status:"needs-action".into(), amount:None, message:Some("MiniMax 尚未返回可确认的领取回执，请查看官方签到面板，勿重复领取".into()) }); };
+        match r as i64 {
+            1 => Ok(Receipt { status:"success".into(), amount:number(d,"points"), message:None }),
+            2 => Ok(Receipt { status:"already".into(), amount:None, message:Some("今日已领过".into()) }),
+            _ => Ok(Receipt { status:"needs-action".into(), amount:None, message:Some("MiniMax 未确认领取结果，请查看当日签到面板，勿重复领取".into()) }),
+        }
     }
 
     /// 查会员额度（get_membership_info），剩余积分取 op_credit_summary
     async fn quota(&self, c: &Cred) -> Result<Quota, PlatformError> {
-        let v = api_post(c, "/matrix/api/v1/commerce/get_membership_info", Some(json!({}))).await?;
-        let status = v.get("base_resp").and_then(|b| b.get("status_code")).and_then(|s| s.as_i64());
-        if status != Some(0) { return Err(PlatformError::business_of(&v)); }
+        let v = desktop_request(c, "/matrix/api/v1/commerce/get_membership_info", "{}", now_ms()).await?;
+        data_object(&v)?;
         // op_credit_summary.total_remaining_amount 可能是字符串（"799.884"）或数字
         let remaining = v.pointer("/op_credit_summary/total_remaining_amount").and_then(|r| match r {
             serde_json::Value::Number(n) => n.as_f64(),
@@ -336,6 +472,26 @@ mod tests {
             expires_at: Some("2026-11-27T00:00:00Z".into()),
             meta: json!({}),
         }
+    }
+
+    #[test]
+    fn desktop_envelope_supports_real_panel_numbers_and_fabrication_rejection() {
+        let today=json!({"day_no":"1","is_today":true,"status":"3","points":"400"});
+        let mut days:Vec<Value>=(2..=7).map(|n|json!({"day_no":n.to_string(),"is_today":false,"status":1,"points":"400","bonus_points":"0"})).collect();
+        days.insert(0,today);
+        let v=json!({"base_resp":{"status_code":0},"data":{"days":days,"scene":"4"}});
+        let panel=data_object(&v).unwrap();
+        assert_eq!(valid_panel(panel).unwrap(),3);
+        let mut bad=panel.clone();bad["days"][0]["status"]=json!("2.5");assert!(valid_panel(&bad).is_err());
+        let mut bad=panel.clone();bad["days"][0]["status"]=json!("3.5");assert!(valid_panel(&bad).is_err());
+        let mut bad=panel.clone();bad["days"][0]["day_no"]=json!("1.5");assert!(valid_panel(&bad).is_err());
+        let mut bad=panel.clone();bad["days"][0]["points"]=json!("NaN");assert!(valid_panel(&bad).is_err());
+        let mut bad=panel.clone();bad.as_object_mut().unwrap().remove("days");assert!(valid_panel(&bad).is_err());
+        let err=data_object(&json!({"base_resp":{"status_code":1406010011},"data":"{\"days\":[]}"})).unwrap_err().to_string();
+        assert!(err.contains("1406010011"));
+        let malformed_error=json!({"base_resp":{"status_code":1406010011},"data":"{}"});
+        let error_envelope=data_object(&malformed_error);
+        assert!(matches!(error_envelope,Err(PlatformError::Business{..})));
     }
 
     #[test]

@@ -18,8 +18,7 @@ use gpui_kit::*;
 impl AppView {
     pub(crate) fn render_accounts(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let accs = self.accounts.clone();
-        let all_plats: Vec<&'static str> = platform::PLATS.iter()
-            .filter(|m| m.provider != "doubao").map(|m| m.provider).collect();
+        let all_plats: Vec<&'static str> = platform::PLATS.iter().map(|m| m.provider).collect();
         let added: Vec<String> = accs.iter().map(|a| a.provider.clone()).collect::<std::collections::HashSet<_>>().into_iter().collect();
         let mut plats: Vec<&'static str> = all_plats.iter().filter(|p| added.contains(&p.to_string())).copied().collect();
         plats.extend(all_plats.iter().filter(|p| !added.contains(&p.to_string())).copied());

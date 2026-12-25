@@ -32,6 +32,7 @@ pub fn adapter_for(provider: &str) -> Option<Box<dyn Adapter>> {
         "workbuddy" => Some(Box::new(super::adapters::workbuddy::WorkBuddyAdapter { intl: false })),
         "workbuddy-intl" => Some(Box::new(super::adapters::workbuddy::WorkBuddyAdapter { intl: true })),
         "minimax" => Some(Box::new(super::adapters::minimax::MiniMaxAdapter)),
+        "doubao" => Some(Box::new(super::adapters::doubao::DoubaoAdapter)),
         "qoder" => Some(Box::new(super::adapters::qoder::QoderAdapter { intl: false })),
         "qoder-intl" => Some(Box::new(super::adapters::qoder::QoderAdapter { intl: true })),
         "codearts" => Some(Box::new(super::adapters::codearts::CodeArtsAdapter { desktop: false })),
@@ -721,6 +722,9 @@ impl Service {
         // 用自然日判重会在 00:00–09:59 之间把当天的真实领取误判成"今日已完成"，
         // 从而整天空转。这里改为**以服务端 state 为准**：服务端说可领就领，
         // 说已领就返回 already（各 adapter 的 claim 已内置 st.checked 判断）。
+        // 豆包网页账号不再用 accounts.status 做前置闸门：旧实现要求先有 ready，
+        // 但没有任何路径能把 needs-action 变成 ready，导致永远提示“请先登录”。
+        // 现在直接以适配器读到的网页登录态为准（见 state_and_claim）。
         let mut outcome = match self.state_and_claim(provider, uid, &mut cred, adapter.as_ref()).await {
             Ok(o) => o,
             Err(e) => {
@@ -751,6 +755,9 @@ impl Service {
         }
         let _ = self.store.record_history(provider, uid, name, &cycle, &outcome.status, outcome.amount, outcome.message.as_deref(), &crate::adapters::now_iso());
         let _ = self.store.update_account_status(provider, uid, &outcome.status, outcome.message.as_deref());
+        if provider == "doubao" && !matches!(outcome.status.as_str(), "success" | "already" | "failed" | "needs-action" | "no-activity") {
+            let _ = self.store.set_account_status(provider, uid, "ready", Some("官方页面状态已确认"));
+        }
         // 连点幂等：成功（或服务端判定已领）都记一笔短时效标记
         if matches!(outcome.status.as_str(), "success" | "already") {
             checkin_mark_recent(&key);
@@ -771,40 +778,43 @@ impl Service {
         // 旧条件 `refresh_token.is_some()` 会把「客户端还开着、只是 token 换了」的账号直接判死。
         let st = match adapter.state(cred).await {
             Ok(s) => s,
+            // 豆包网页没有 refresh_token 链可走，Auth 就是“窗口里还没登录”，直接给出可操作提示。
+            Err(PlatformError::Auth) if provider == "doubao" => {
+                return Ok(CheckinOutcome { provider: provider.into(), uid: uid.into(), status: "needs-action".into(), amount: None,
+                    message: Some("豆包网页未登录或登录已失效；请点“官网登录”在专用窗口完成登录，再点刷新".into()) });
+            }
             Err(PlatformError::Auth) => {
                 *cred = self.refreshed_cred(provider, uid, cred).await?;
                 adapter.state(cred).await?
             }
             Err(e) => return Err(e),
         };
+        // 网页登录态已确认：先把账号从 needs-action 提升为 ready，后续巡检/额度不再重复走登录闸门。
+        if provider == "doubao" {
+            let _ = self.store.set_account_status(provider, uid, "ready", Some("豆包网页登录已确认"));
+        }
+        if st.checked {
+            return Ok(CheckinOutcome { provider: provider.into(), uid: uid.into(), status: "already".into(), amount: None,
+                message: if provider == "trae" { Some("今日已签到（9095）".into()) } else { None } });
+        }
         let receipt = adapter.claim(cred, &st).await;
-        // claim 报 BUSINESS code=1001/1002（token 过期）→ refresh 换票后重试一次（不换设备号）
-        let receipt = match &receipt {
-            Err(e) if is_auth_business_err(e) => {
-                match self.refreshed_cred(provider, uid, cred).await {
-                    Ok(nc) => {
-                        *cred = nc;
-                        adapter.claim(cred, &st).await
-                    }
-                    Err(_) => receipt, // 续期失败：保留原错误（提示重新登录）
-                }
-            }
-            _ => receipt,
-        };
-        // trae 设备冲突（9074/9095）自动换号重试；成功后记忆新设备号
+        // A claim POST can be accepted even if its response is an auth/format/timeout
+        // error. Never replay a claim or rotate to a random identity on an uncertain
+        // outcome. The next manual check reads authoritative status first.
+        // 9095 also means already checked in on this device: no rotation.
         Ok(match receipt {
             Ok(r) => CheckinOutcome { provider: provider.into(), uid: uid.into(), status: r.status.clone(), amount: r.amount, message: r.message.clone() },
             Err(e) => {
                 let msg = e.to_string();
                 if is_auth_business_err(&e) {
-                    // 1001/1002 鉴权失败且无法续期：标记 auth-expired（与 UI「授权过期」徽标对应）
-                    CheckinOutcome { provider: provider.into(), uid: uid.into(), status: "auth-expired".into(), amount: None, message: Some(format!("{msg}（token 已过期且无法自动续期，请重新登录 Trae 客户端后「扫描本机」）")) }
-                } else if msg.contains("9074") || msg.contains("9095") {
-                    if let Some(o) = self.trae_rotate_device_retry(provider, uid, &cred.name, cred, adapter).await {
-                        o
-                    } else {
-                        CheckinOutcome { provider: provider.into(), uid: uid.into(), status: "failed".into(), amount: None, message: Some(msg) }
-                    }
+                    // 领取请求已提交，不把它当成未授权去刷新/重放。
+                    CheckinOutcome { provider: provider.into(), uid: uid.into(), status: "needs-action".into(), amount: None,
+                        message: Some(format!("{msg}；领取结果未确认，请查看官方客户端状态")) }
+                } else if matches!(e, PlatformError::Restricted(ref code) if code == "9074") && provider == "trae" {
+                    CheckinOutcome { provider: provider.into(), uid: uid.into(), status: "needs-action".into(), amount: None,
+                        message: Some("Trae 设备签到受限，未自动换设备重试；若结果不明请查客户端状态，勿重复领取".into()) }
+                } else if provider == "doubao" && matches!(e, PlatformError::Local(_)) {
+                    CheckinOutcome { provider: provider.into(), uid: uid.into(), status: "needs-action".into(), amount: None, message: Some(format!("{msg}；请核实官方页面并在专用窗口登录")) }
                 } else {
                     CheckinOutcome { provider: provider.into(), uid: uid.into(), status: "failed".into(), amount: None, message: Some(msg) }
                 }
@@ -831,6 +841,11 @@ impl Service {
         // 额度持久化：下次启动直接展示，无需手动点击
         if let Ok(qj) = serde_json::to_string(&q) {
             let _ = self.store.update_account_quota(provider, uid, &qj);
+        }
+        // 能读到官方额度就说明网页会话有效：顺手把“请先登录”的残留状态纠正过来。
+        if provider == "doubao" {
+            let _ = self.store.set_account_status(provider, uid, "no-activity",
+                Some("豆包网页登录已确认；每日签到仅在豆包电脑版开放，网页端可查询额度"));
         }
         Ok(q)
     }
@@ -913,6 +928,18 @@ impl Service {
     }
 
     /// 本机扫描导入（trae/wb/qoder/minimax/zcode/codearts），对齐 CLI import 逻辑。
+    /// 豆包的网页登录单独登记；只在隔离浏览器完成官方登录后保存绑定，不读取客户端 Cookie。
+    pub fn import_web_doubao(&self, uid: &str) -> Result<Value, PlatformError> {
+        let key = uid.strip_prefix("web:").filter(|k| (16..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_hexdigit())).ok_or_else(|| PlatformError::Local("无效的豆包专用登录配置".into()))?;
+        let name = format!("豆包网页 · {}", &key[..key.len().min(8)]);
+        let meta = json!({"profileKey": key, "channel": "official-web"});
+        let binding = Cred { provider: "doubao".into(), uid: uid.into(), name: name.clone(), meta, ..Default::default() };
+        let auth = serde_json::to_string(&binding).map_err(|e| PlatformError::Local(e.to_string()))?;
+        self.store.upsert_account("doubao", uid, &name, "", &auth).map_err(|e| PlatformError::Local(e.to_string()))?;
+        self.store.set_account_status("doubao", uid, "needs-action", Some("请绑定已登录的专用网页配置，再验证官方页面状态")).map_err(|e| PlatformError::Local(e.to_string()))?;
+        Ok(json!({"provider":"doubao","uid":uid,"name":name}))
+    }
+
     pub async fn import_account(&self, platform: &str, intl: bool) -> Result<Value, PlatformError> {
         let cred = match platform {
             "trae" => {
@@ -939,6 +966,9 @@ impl Service {
                 if let Some(v) = &id.app_version { meta["appVersion"] = json!(v); }
                 if let Some(v) = &id.build_version { meta["buildVersion"] = json!(v); }
                 if !id.os_version.is_empty() { meta["osVersion"] = json!(id.os_version); }
+                if let Some(brand) = &id.device_brand { meta["deviceBrand"] = json!(brand); }
+                meta["reqSource"] = json!(id.req_source);
+
                 crate::adapters::Cred {
                     provider: "trae".into(),
                     uid,
@@ -949,6 +979,7 @@ impl Service {
                     meta,
                 }
             }
+            "doubao" => return Err(PlatformError::Local("请使用豆包卡片上的“官网登录”创建新的独立浏览器绑定".into())),
             "wb" | "workbuddy" => {
                 // 新版会话字段级加密：read_session_full 会在需要时拉起客户端取密钥解密
                 let sess = crate::adapters::wb_local::read_session_full(intl)
@@ -1418,3 +1449,5 @@ mod minimax_refresh_tests {
         assert_eq!(cred_expiry_ms("minimax", &c), Some(1_900_000_000_000));
     }
 }
+
+

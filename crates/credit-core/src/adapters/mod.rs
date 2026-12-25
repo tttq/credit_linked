@@ -15,6 +15,9 @@ pub mod workbuddy;
 pub mod minimax;
 /// MiniMax Code 本机客户端凭据读取。
 pub mod minimax_local;
+/// 豆包：使用独立浏览器登录官方页面签到，不复用本机客户端会话。
+pub mod doubao;
+pub mod doubao_ui;
 /// Qoder 在线 API 适配（国内/国际双线）。
 pub mod qoder;
 /// 华为云码道（CodeArts）在线 API 适配（STS 换票、DPoP 签名）。

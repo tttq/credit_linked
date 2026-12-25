@@ -164,13 +164,27 @@ impl Router {
         creds.into_iter().map(|(c, _)| c).collect()
     }
 
-    /// 显式选号（provider:uid）
-    pub fn account_by_ref(&self, r#ref: &str) -> Option<Cred> {
+    /// 显式选号（provider:uid）；必须先按目标平台确认它确实属于可路由的凭据。
+    pub fn account_by_ref(&self, platform: Platform, r#ref: &str) -> Option<Cred> {
         let (p, u) = r#ref.split_once(':')?;
+        let accepted: &[&str] = if platform == Platform::CodeArts {
+            &["codearts", "codearts-desktop"]
+        } else {
+            &[platform.account_provider()]
+        };
+        if !accepted.contains(&p) { return None; }
+        let full = self.store.list_accounts_full().ok()?;
+        if full.iter().any(|a| a.provider == p && a.uid == u && a.status == "failed") {
+            return None;
+        }
         let rows = self.store.list_accounts().ok()?;
-        rows.iter()
-            .find(|(ap, au, _, _, _)| ap == p && au == u)
-            .and_then(|(_, _, _, _, auth)| serde_json::from_str::<Cred>(auth).ok())
+        let (_, _, _, _, auth) = rows.into_iter().find(|(ap, au, _, _, _)| ap == p && au == u)?;
+        let cred = serde_json::from_str::<Cred>(&auth).ok()?;
+        if (cred.token.is_empty() && !p.starts_with("codearts"))
+            || (platform == Platform::TraeEnterprise && !Self::is_enterprise_cred(&cred)) {
+            return None;
+        }
+        Some(cred)
     }
 
     /// 凭据是否企业租户账号（决定 Trae 是否走企业网关）

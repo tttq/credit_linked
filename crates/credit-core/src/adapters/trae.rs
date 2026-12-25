@@ -1,6 +1,5 @@
 //! Trae 适配器（api.trae.cn）。
-//! headers: Authorization: Cloud-IDE-JWT {token} / x-device-id(16位数字) / x-user-region: CN
-//!          / x-lscbd-platform: windows；签到 body 注入 req_source。
+//! headers: Authorization: Cloud-IDE-JWT {token} / x-device-id / x-user-region / 客户端设备与版本头。
 //! 端点：/trae/api/v2/ug/checkin_credits/{status,claim}、/trae/api/v2/pay/ide_user_ent_usage。
 //! 错误码：9074 RESTRICTED、9095 设备已签。
 
@@ -51,9 +50,26 @@ fn headers(c: &Cred) -> Vec<(String, String)> {
         ("Authorization".into(), format!("Cloud-IDE-JWT {}", c.token)),
         ("x-device-id".into(), dev),
         ("x-user-region".into(), "CN".into()),
-        ("x-lscbd-platform".into(), "windows".into()),
         ("User-Agent".into(), "Trae".into()),
-    ]
+    ].into_iter().chain(trae_device_headers(&c.meta)).collect()
+}
+
+fn meta_text(meta: &Value, key: &str) -> Option<String> {
+    let value = match meta.get(key)? { Value::String(s) => s.clone(), Value::Number(n) => n.to_string(), _ => return None };
+    let clean: String = value.chars().filter(|c| !c.is_control()).collect();
+    (!clean.trim().is_empty()).then_some(clean)
+}
+
+/// 原生 _applyUgDeviceHeaders：云端账号仅保存旧凭据时，按当前官方客户端的实际平台补齐。
+fn trae_device_headers(meta: &Value) -> Vec<(String, String)> {
+    let os = std::env::consts::OS;
+    let fallback_type = if os == "macos" { "mac" } else if os == "windows" { "windows" } else { "linux" };
+    let mut headers = vec![("x-device-type".into(), meta_text(meta, "osName").unwrap_or_else(|| fallback_type.into()))];
+    if let Some(v) = meta_text(meta, "osVersion") { headers.push(("x-os-version".into(), v)); }
+    else { let v = crate::adapters::trae_local::os_version_string(); if v != "macOS" && v != "Windows" && v != "Linux" { headers.push(("x-os-version".into(), v)); } }
+    if let Some(v) = meta_text(meta, "appVersion") { headers.push(("x-app-version".into(), v)); }
+    if let Some(v) = meta_text(meta, "deviceBrand") { headers.push(("x-device-brand".into(), v)); }
+    headers
 }
 
 fn host_of(c: &Cred) -> String {
@@ -63,6 +79,51 @@ fn host_of(c: &Cred) -> String {
         .unwrap_or("https://api.trae.cn")
         .trim_end_matches('/')
         .to_string()
+}
+
+fn checkin_error(v: &Value) -> Option<PlatformError> {
+    let code = v.get("code").or_else(|| v.pointer("/Result/code"))?;
+    let n = code.as_i64().or_else(|| code.as_str().and_then(|s| s.parse::<i64>().ok()))?;
+    if n == 0 { return None; }
+    let msg = v.get("msg").or_else(|| v.get("message")).and_then(Value::as_str).unwrap_or("").to_string();
+    Some(match n { 9074 => PlatformError::Restricted("9074".into()), 1001 | 1002 => PlatformError::Auth, _ => PlatformError::Business { code: json!(n), message: msg } })
+}
+
+/// 仅 HTTP 2xx（网络层已检查）+ 数值 code=0 + data 对象才是成功。优先上报顶层错误，不丢鉴权或风控原因。
+fn checkin_data(v: Value) -> Result<Value, PlatformError> {
+    if let Some(e) = checkin_error(&v) { return Err(e); }
+    if v.get("data").is_none() && (v.get("checked_in").is_some() || v.get("did_checked_in").is_some()) {
+        // The shipped macOS 3.4.38 endpoint returns the check-in fields directly, not in data.
+        return Ok(v);
+    }
+    match v {
+        Value::Object(mut m) => match m.remove("data") {
+            Some(d @ Value::Object(_)) => Ok(d),
+            _ => Err(PlatformError::Format("Trae checkin response missing data object".into())),
+        },
+        _ => Err(PlatformError::Format("Trae checkin response missing data object".into())),
+    }
+}
+
+fn receipt_credits(d: &Value) -> Option<f64> {
+    d.get("credits").and_then(Value::as_f64).filter(|n| n.is_finite()).or_else(|| d.get("extra_credits").and_then(Value::as_f64).filter(|n| n.is_finite()))
+}
+
+fn parse_checkin_state(d: &Value) -> Result<CheckinState, PlatformError> {
+    let checked = d.get("checked_in").or_else(|| d.get("did_checked_in"))
+        .and_then(Value::as_bool).ok_or_else(|| PlatformError::Format("cannot parse trae checkin state".into()))?;
+    // 已领取仍为已领取，即使 enable=false；仅明确 enable=true & checked_in=false 才自动领取。
+    Ok(CheckinState { checked, claimable: !checked && d.get("enable").and_then(Value::as_bool) == Some(true),
+        reward_amount: receipt_credits(d), raw: d.clone(), ..Default::default() })
+}
+
+fn claim_response(v: Value) -> Result<Receipt, PlatformError> {
+    let flag = v.get("code").or_else(|| v.get("Result").and_then(|x| x.get("code"))).and_then(Value::as_i64);
+    if flag == Some(9095) {
+        return Ok(Receipt { status: "already".into(), amount: None, message: Some("Trae 设备今日已签到 (9095)".into()) });
+    }
+    let d = checkin_data(v)?;
+    Ok(Receipt { status: "success".into(), amount: receipt_credits(&d), message: None })
 }
 
 async fn request(c: &Cred, path: &str, method: Method, body: Option<Value>) -> Result<Value, PlatformError> {
@@ -87,22 +148,10 @@ impl Adapter for TraeAdapter {
         Ok(d)
     }
 
-    /// 查签到状态：checked_in 字段可能是 bool 或数字（0/非 0）
+    /// 查签到状态：与原生命令一致，仅 bool 才是签到标记；不把未知响应当作可领取。
     async fn state(&self, c: &Cred) -> Result<CheckinState, PlatformError> {
-        let d = business(request(c, "/trae/api/v2/ug/checkin_credits/status", Method::POST, Some(json!({ "req_source": self.req_source }))).await?)?;
-        let flag = d.get("checked_in").or_else(|| d.get("today_checked_in"));
-        let checked = match flag {
-            Some(Value::Bool(b)) => *b,
-            Some(Value::Number(n)) => n.as_i64() != Some(0),
-            _ => return Err(PlatformError::Format("cannot parse trae checkin state".into())),
-        };
-        Ok(CheckinState {
-            checked,
-            claimable: !checked,
-            reward_amount: d.get("credits").and_then(|v| v.as_f64()).or_else(|| d.get("extra_credits").and_then(|v| v.as_f64())),
-            raw: d,
-            ..Default::default()
-        })
+        let d = checkin_data(request(c, "/trae/api/v2/ug/checkin_credits/status", Method::POST, Some(json!({ "req_source": self.req_source }))).await?)?;
+        parse_checkin_state(&d)
     }
 
     /// 领取签到积分；业务码 9074=设备受限(Restricted)、9095=设备今日已签
@@ -113,25 +162,8 @@ impl Adapter for TraeAdapter {
         if !st.claimable {
             return Ok(Receipt { status: "no-activity".into(), amount: None, message: Some("当前暂无可领取活动".into()) });
         }
-        let d = business(
-            request(c, "/trae/api/v2/ug/checkin_credits/claim", Method::POST, Some(json!({ "req_source": self.req_source }))).await?,
-        )
-        .map_err(|e| match &e {
-            PlatformError::Business { code, .. } => match code.as_i64() {
-                Some(9074) => PlatformError::Restricted("9074".into()),
-                Some(9095) => PlatformError::Format("9095 device already checked".into()),
-                // 1001/1002 = TRAE 官方鉴权错误段（1001 鉴权失败 / 1002 令牌过期）
-                // → 映射为 Auth，让上层统一走 refresh_token 续期链路后重试
-                Some(1001) | Some(1002) => PlatformError::Auth,
-                _ => e,
-            },
-            _ => e,
-        })?;
-        Ok(Receipt {
-            status: "success".into(),
-            amount: d.get("credits").and_then(|v| v.as_f64()).or_else(|| d.get("extra_credits").and_then(|v| v.as_f64())),
-            message: None,
-        })
+        let v = request(c, "/trae/api/v2/ug/checkin_credits/claim", Method::POST, Some(json!({ "req_source": self.req_source }))).await?;
+        claim_response(v)
     }
 
     /// 查积分包：逐 entitlement pack 拆 parts，usage_summary 兜底整体 remaining
@@ -301,6 +333,35 @@ impl Adapter for TraeAdapter {
     }
 }
 
+#[cfg(test)]
+mod checkin_contract_tests {
+    use super::*;
+    #[test] fn native_flat_state_requires_matching_booleans() {
+        let c = |raw: Value| checkin_data(raw).and_then(|d| parse_checkin_state(&d));
+        let v=c(json!({"checked_in":true,"did_checked_in":true,"enable":true,"credits":50,"code":0})).unwrap();
+        assert!(v.checked && !v.claimable);
+        let v=c(json!({"checked_in":false,"enable":true})).unwrap();
+        assert!(!v.checked && v.claimable);
+        assert!(c(json!({"checked_in":"false","enable":true})).is_err());
+        assert!(c(json!({"checked_in":false,"enable":"true"})).unwrap().claimable == false);
+        assert!(matches!(checkin_data(json!({"code":9074,"message":"restricted"})),Err(PlatformError::Restricted(ref s)) if s=="9074"));
+        assert!(matches!(checkin_data(json!({"Result":{"code":1001}})),Err(PlatformError::Auth)));
+    }
+    #[test] fn claim_already_and_device_headers() {
+        assert!(matches!(claim_response(json!({"code":9095})),Ok(r) if r.status=="already"));
+        assert!(matches!(claim_response(json!({"code":9074})),Err(PlatformError::Restricted(ref s)) if s=="9074"));
+        assert!(matches!(claim_response(json!({"code":0})),Err(PlatformError::Format(_))));
+        let wrapped=json!({"Result":{"code":0,"data":{"credits":50}}}).get("Result").cloned().unwrap();
+        assert!(claim_response(wrapped).unwrap().amount==Some(50.0));
+        let hs=trae_device_headers(&json!({"osName":"mac","osVersion":"macOS 25.6.0","appVersion":"3.4.38","deviceBrand":"Mac17,6"}));
+        let h=|s:&str| hs.iter().find(|(k,_)|k==s).map(|(_,v)|v.as_str());
+        assert_eq!(h("x-device-brand"),Some("Mac17,6"));
+        assert_eq!(h("x-app-version"),Some("3.4.38"));
+        assert_eq!(h("x-os-version"),Some("macOS 25.6.0"));
+        assert_eq!(h("x-lscbd-platform"),None);
+    }
+}
+
 // ===== 登录流程（对齐 vendor/traeAuth.mjs） =====
 
 #[derive(Clone)]
@@ -362,7 +423,7 @@ pub struct SysInfo {
 }
 
 /// 本机系统信息（对齐官方 `iCubeSystemInformationService` 的 win32 分支）：
-/// - `osName = Ch==="win32" ? "windows"` 
+/// - `osName = Ch==="win32" ? "windows"`
 /// - `osVersion = os.version()`（Node 在 Windows 上返回产品名，如 “Windows 11 家庭中文版”）
 /// - `deviceModel/deviceManufacturer` 来自 electron `ahaDeviceService.deviceInfo`（即 CIM 的
 ///   `Win32_ComputerSystem.Model/Manufacturer`）
@@ -831,4 +892,3 @@ pub fn os_version() -> String {
 pub fn username() -> String {
     std::env::var("USERNAME").unwrap_or_else(|_| "user".into())
 }
-

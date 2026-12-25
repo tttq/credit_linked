@@ -300,8 +300,21 @@ pub fn trae_chat_headers(token: &str, meta: &Value) -> Vec<(String, String)> {
     let build = meta.get("buildVersion").and_then(|v| v.as_str()).map(|s| s.to_string());
     let app_version = meta.get("appVersion").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let version_code = trae_version_code(build.as_deref());
-    let os_version = meta.get("osVersion").and_then(|v| v.as_str()).unwrap_or("Windows");
-    let device_brand = meta.get("deviceBrand").and_then(|v| v.as_str()).unwrap_or("PC");
+    let meta_str = |key: &str| meta.get(key).and_then(|v| v.as_str()).map(str::trim)
+        .filter(|v| !v.is_empty() && !v.contains(['\r', '\n']));
+    let os_version = meta_str("osVersion").unwrap_or("Windows");
+    let device_brand = meta_str("deviceBrand").unwrap_or("PC");
+    // 当前客户端在 macOS 上发 darwin/mac，Android/iOS 等其它值不能误报成 Windows。
+    let device_type = meta_str("osName")
+        .map(|s| s.to_ascii_lowercase())
+        .map(|s| match s.as_str() {
+            "darwin" | "macos" | "mac" => "mac",
+            "linux" => "linux",
+            "android" => "android",
+            "ios" => "ios",
+            _ => "windows",
+        })
+        .unwrap_or("windows");
 
     let mut hs = vec![
         ("Authorization".to_string(), format!("Cloud-IDE-JWT {token}")),
@@ -313,7 +326,7 @@ pub fn trae_chat_headers(token: &str, meta: &Value) -> Vec<(String, String)> {
         ("x-app-id".to_string(), TRAE_APP_ID.to_string()),
         ("x-machine-id".to_string(), machine_id.to_string()),
         ("x-device-id".to_string(), device_id.to_string()),
-        ("x-device-type".to_string(), "windows".to_string()),
+        ("x-device-type".to_string(), device_type.to_string()),
         ("x-device-brand".to_string(), device_brand.to_string()),
         ("x-os-version".to_string(), os_version.to_string()),
         ("x-app-version-code".to_string(), version_code.clone()),
@@ -1344,4 +1357,3 @@ pub fn attach_trae_tools(body: &mut Value, tools: &[Value]) {
     }).collect();
     body["tools"] = json!(converted);
 }
-

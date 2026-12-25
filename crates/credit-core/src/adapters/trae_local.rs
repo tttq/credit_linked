@@ -82,6 +82,8 @@ pub struct TraeIdentity {
     pub build_version: Option<String>,
     pub os_version: String,
     pub device_cpu: Option<String>,
+    pub device_brand: Option<String>,
+    pub req_source: i64,
 }
 
 /// 从 userData 目录读取身份（storage.json + machineid + product.json）
@@ -111,11 +113,24 @@ pub fn read_identity(data_dir: &std::path::Path) -> Option<TraeIdentity> {
         build_version,
         os_version: os_version_string(),
         device_cpu: None,
+        device_brand: find_product_field("providerCode").and_then(find_product_device_brand),
+        req_source: if find_product_field("providerCode").as_deref().map(|p| p.to_ascii_lowercase().contains("solo")).unwrap_or(false) { 2 } else { 1 },
     })
 }
 
 /// 探测本机 Trae 安装目录下的 `resources/app/product.json`（多候选路径）
 fn find_product_json() -> Option<PathBuf> {
+    if let Some(app) = std::env::var_os("TRAE_HOME").map(PathBuf::from) {
+        let p = app.join("resources/app/product.json");
+        if p.exists() { return Some(p); }
+    }
+    // The live bundle shipped with the macOS app; similarly located on Linux.
+    for root in ["/Applications", "/Users/Shared", "/opt"] {
+        for name in ["Trae CN.app/Contents", "TRAE SOLO CN.app/Contents", "Trae.app/Contents", "Trae SOLO.app/Contents"] {
+            let p = PathBuf::from(root).join(name).join("Resources/app/product.json");
+            if p.exists() { return Some(p); }
+        }
+    }
     let local = std::env::var("LOCALAPPDATA").ok().map(PathBuf::from);
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(l) = local { roots.push(l); }
@@ -231,6 +246,21 @@ pub fn user_display_name() -> String {
         .unwrap_or_default()
 }
 
+fn find_product_field(key: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(find_product_json()?).ok()?;
+    let p: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    p.get(key).and_then(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+#[cfg(target_os = "macos")]
+fn find_product_device_brand(provider: String) -> Option<String> {
+    let _ = provider;
+    let v = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.model"]).output().ok()?;
+    v.status.success().then(|| String::from_utf8_lossy(&v.stdout).trim().to_string()).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_' | b'.')))
+}
+#[cfg(not(target_os = "macos"))]
+fn find_product_device_brand(_: String) -> Option<String> { None }
+
 pub fn os_version_string() -> String {
     if cfg!(windows) {
         // 与插件同格式："Windows 10.0.22631"；用 cmd ver 拿不到内部版本号时退回 "Windows"
@@ -304,7 +334,16 @@ pub fn read_live_auth() -> Option<TraeLiveAuth> {
     let host = auth.get("host").and_then(|h| h.as_str()).unwrap_or("").to_string();
     let is_intl = !host.is_empty() && !host_ends_with_cn(&host);
     let identity = read_identity(&dir).unwrap_or_default();
-    Some(TraeLiveAuth { data_dir: dir, device_id: device_id_of(&storage), auth, is_intl, host: if host.is_empty() { None } else { Some(host) }, identity })
+    // An Aha migration supersedes the legacy iCube registration. Keep using
+    // this installation's persistent guarantee rather than inventing another ID.
+    let registered_device = if storage.get("has_device_id_updated_to_aha").and_then(Value::as_bool) == Some(true) {
+        storage.get("telemetry.devDeviceId").and_then(Value::as_str)
+            .or_else(|| storage.get("telemetry.deviceId").and_then(Value::as_str))
+    } else { None };
+    let legacy_owned = device_id_of(&storage);
+    let legacy_device = registered_device.or(legacy_owned.as_deref());
+    let device_id = legacy_device.filter(|id| !id.trim().is_empty() && *id != "0").map(str::to_owned);
+    Some(TraeLiveAuth { data_dir: dir, device_id, auth, is_intl, host: if host.is_empty() { None } else { Some(host) }, identity })
 }
 
 fn host_ends_with_cn(host: &str) -> bool {

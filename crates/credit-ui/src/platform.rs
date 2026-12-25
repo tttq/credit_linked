@@ -25,7 +25,7 @@ pub const PLATS: &[PlatMeta] = &[
     PlatMeta { provider: "codearts",          color: "#e93442", login: "browser", icon_file: Some("codearts.svg"),          multi: true },
     PlatMeta { provider: "codearts-desktop",  color: "#854cf5", login: "browser", icon_file: Some("codearts-desktop.png"),  multi: true },
     PlatMeta { provider: "zcode",             color: "#2e7a6f", login: "none",    icon_file: None,                          multi: false },
-    PlatMeta { provider: "doubao",            color: "#c78f79", login: "none",    icon_file: None,                          multi: false },
+    PlatMeta { provider: "doubao",            color: "#c78f79", login: "browser",    icon_file: None,                          multi: false },
 ];
 
 /// 查平台元数据（未收录返回兜底灰色）

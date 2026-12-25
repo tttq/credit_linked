@@ -1,4 +1,4 @@
-//! platformFetch 等价实现：https 强制 + 17 host 白名单 + redirect none + 15s 超时
+//! platformFetch 等价实现：https 强制 + host 白名单 + redirect none + 超时
 //! + 状态码映射 + 强制 JSON + business 解包。行为逐条对齐 adapters/http.ts。
 
 use std::sync::OnceLock;
@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::error::PlatformError;
 
 /// 平台 host 白名单：platform_fetch 只允许访问这些域名（配合 https 强制）。
-pub const HOSTS: [&str; 17] = [
+pub const HOSTS: [&str; 18] = [
     "zcode.z.ai",
     "bigmodel.cn",
     "api.trae.cn",
@@ -25,6 +25,8 @@ pub const HOSTS: [&str; 17] = [
     "openapi.qoder.com.cn",
     "openapi.qoder.sh",
     "agent.minimax.cn",
+    // Code 3.1.x 的签到/额度仍使用桌面业务域，不是旧 OAuth CLI 域。
+    "code.minimax.cn",
     "account.minimax.cn",
     "snap-access.cn-north-4.myhuaweicloud.com",
     "sts.cn-north-4.myhuaweicloud.com",
@@ -75,15 +77,21 @@ pub async fn platform_fetch(
         .send()
         .await
         .map_err(|e| PlatformError::Network(e.to_string()))?;
-    match resp.status().as_u16() {
+    let status = resp.status();
+    match status.as_u16() {
         401 => return Err(PlatformError::Auth),
         429 => return Err(PlatformError::Rate),
         403 => return Err(PlatformError::Forbidden),
         _ => {}
     }
-    resp.json::<Value>()
-        .await
-        .map_err(|e| PlatformError::Format(e.to_string()))
+    let bytes = resp.bytes().await.map_err(|e| PlatformError::Network(e.to_string()))?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|e| PlatformError::Format(e.to_string()))?;
+    // Error envelopes can have a non-2xx status with the provider error in JSON.
+    if !status.is_success() {
+        if value.get("Result").and_then(|v| v.get("code")).is_some() { return Ok(value); }
+        return Err(PlatformError::business_of(&value));
+    }
+    Ok(value)
 }
 
 /// business(body)：code 缺省视为成功；code ∈ {0,"0",200,"200"} 放行；否则 BUSINESS（原码原文）。

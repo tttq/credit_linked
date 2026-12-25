@@ -29,6 +29,9 @@ pub enum FlowData {
     Wb { state: String },
     /// codearts: 回调监听后台任务 + 完成写回 shared
     CodeArts { shared: Arc<Mutex<Option<Result<Cred, String>>>> },
+    /// 豆包官方网页登录：只保留配置绑定结果，不保存网页 Cookie。
+    Doubao(Arc<Mutex<Option<Result<Cred, String>>>>),
+
     /// 已完成（trae/codearts 后台任务写入）
     Done(Result<Cred, String>),
 }
@@ -133,7 +136,23 @@ pub fn parse_query(raw: &str) -> HashMap<String, String> {
 /// 返回 (sessionId, url, expiresIn 秒)
 pub async fn start_login(provider: &str) -> Result<(String, String, u64), PlatformError> {
     match provider {
-        "doubao" | "doubao-work" => Err(PlatformError::Local("豆包网页登录由正式桌面端独立窗口处理".into())),
+        "doubao" => {
+            let initial=crate::adapters::doubao_ui::prepare_isolated_login().await?;
+            let uid=initial.get("uid").and_then(Value::as_str).ok_or_else(||PlatformError::Local("未返回私人浏览器配置".into()))?.to_string();
+            let key=uid.strip_prefix("web:").unwrap_or_default().to_string();
+            let sid=new_id(); let shared=Arc::new(Mutex::new(Some(Ok(Cred { provider:"doubao".into(), uid, name:format!("豆包网页 · {}", &key[..key.len().min(8)]), meta:json!({"profileKey":key,"channel":"official-web"}), ..Default::default() }))));
+            flows().lock().map_err(|_| PlatformError::Local("豆包登录会话锁不可用".into()))?.insert(sid.clone(), Flow { session_id:sid.clone(), provider:"doubao".into(), url:"https://www.doubao.com/pc/agent-explore".into(), expires_at:now_ms()+600_000, data:FlowData::Doubao(shared.clone()) });
+            let (session,reply)= (sid.clone(),shared);
+            tokio::spawn(async move {
+                let result=crate::adapters::doubao_ui::launch_isolated_login(&initial).await;
+                if result.is_err() {
+                    *reply.lock().unwrap()=Some(Err("独立浏览器未打开；请安装 Chrome/Edge 或设置 CREDIT_DOUBAO_CHROME".into()));
+                    let mut m=flows().lock().unwrap_or_else(|e|e.into_inner()); if let Some(f)=m.get_mut(&session) { f.data=FlowData::Done(Err("独立浏览器未打开；请安装 Chrome/Edge 或设置 CREDIT_DOUBAO_CHROME".into())); f.expires_at=now_ms()+5000; }
+                }
+            });
+            Ok((sid, "https://www.doubao.com/pc/agent-explore".into(), 600))
+        },
+        "doubao-work" => Err(PlatformError::Local("豆包企业版不在本次每日签到接入范围".into())),
         "workbuddy-intl" | "zcode" | "qoder-intl" => Err(PlatformError::Local(
             "该平台仅支持扫描本机当前账号：请在对应官方客户端登录后使用「导入」".into(),
         )),
@@ -407,7 +426,31 @@ pub async fn poll_login(session_id: &str) -> Result<PollOut, PlatformError> {
     let Some(f) = f else {
         return Ok(PollOut { status: "expired".into(), credential: None, error: None });
     };
+    let mut doubao_verified = false;
     let cred = match f.data {
+        FlowData::Doubao(shared) => {
+            let c = match shared.lock().map_err(|_| PlatformError::Local("豆包登录状态锁不可用".into()))?.clone() {
+                None => None,
+                Some(Ok(c)) => Some(c),
+                Some(Err(e)) => return Ok(PollOut {status:"error".into(), credential:None, error:Some(e)}),
+            };
+            // 窗口打开不等于登录成功：轮询时直接读专用配置里的真实网页会话。
+            // 新版登录窗口带本地 CDP 端口，可复用同一窗口，不会抢配置锁。
+            if let Some(c) = c {
+                let key = c.meta.get("profileKey").and_then(Value::as_str).unwrap_or("").to_string();
+                match crate::adapters::doubao_ui::check_isolated_login(&key).await {
+                    Ok(r) if matches!(r.get("state").and_then(Value::as_str), Some("已登录" | "需要桌面端" | "可签到" | "今日已领")) => {
+                        doubao_verified = true;
+                        Some(c)
+                    }
+                    Ok(_) => return Ok(PollOut { status: "pending".into(), credential: None, error: None }),
+                    Err(PlatformError::Auth) => return Ok(PollOut { status: "pending".into(), credential: None, error: None }),
+                    Err(e) => return Ok(PollOut { status: "error".into(), credential: None, error: Some(e.to_string()) }),
+                }
+            } else {
+                None
+            }
+        }
         FlowData::Done(res) => match res {
             Ok(c) => Some(c),
             Err(e) => {
@@ -487,8 +530,10 @@ pub async fn poll_login(session_id: &str) -> Result<PollOut, PlatformError> {
         }
         FlowData::Trae { .. } | FlowData::CodeArts { .. } => None,
     };
-    let status = if cred.is_some() { "ready" } else { "pending" };
-    if cred.is_some() { flows().lock().unwrap().remove(session_id); }
+    // 豆包：只有读到了真实网页会话才算 ready；仅“窗口已打开”保持 pending，轮询会继续。
+    let doubao=f.provider=="doubao";
+    let status = if cred.is_some() && (!doubao || doubao_verified) { "ready" } else { "pending" };
+    if cred.is_some() && status == "ready" { flows().lock().unwrap().remove(session_id); }
     Ok(PollOut { status: status.into(), credential: cred, error: None })
 }
 

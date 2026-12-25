@@ -312,10 +312,16 @@ pub async fn login_poll(session_id: String) -> Result<serde_json::Value, String>
         if let Some(exp) = &c.expires_at {
             let _ = s.store.update_account_expires(&c.provider, &c.uid, Some(exp));
         }
+        if c.provider == "doubao" {
+            // 核心层只有在真实读到专用窗口的网页会话后才返回 ready，这里不再重复开浏览器。
+            let _ = s.store.set_account_status(&c.provider, &c.uid, "no-activity",
+                Some("豆包网页登录已确认；每日签到仅在豆包电脑版开放，网页端可查询额度"));
+        }
         v["account"] = serde_json::json!({ "provider": c.provider, "uid": c.uid, "name": c.name });
     }
     if let Some(err) = &out.error {
         v["error"] = serde_json::json!(err);
+        if let Ok(s) = svc() { let _ = s.store.set_account_status("doubao", "", "needs-action", Some(err)); }
     }
     Ok(v)
 }

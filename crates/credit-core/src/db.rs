@@ -190,7 +190,23 @@ impl Store {
         Ok(())
     }
 
-    /// 更新账号状态列与提示消息（idle/success/already/failed/auth-expired 等，UI 徽标用）。
+    /// 故障自动切换使用条件更新：仅当用户仍选中故障账号（或仍是自动）时替换引用，
+    /// 不能覆盖并行请求期间用户新选的「当前账号」。
+    pub fn repair_gateway_account(&self, from: &str, to: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE settings SET value=?1 WHERE key='gw_account' AND (value=?2 OR value='')",
+            rusqlite::params![to, from],
+        )? != 0)
+    }
+
+    /// 仅在用户仍选中旧账号、或处于自动选号时接管当前账号；不能覆盖并发请求期间的新选择。
+    pub fn set_account_status(&self, provider: &str, uid: &str, status: &str, message: Option<&str>) -> anyhow::Result<()> {
+        let n = self.conn.lock().unwrap().execute("UPDATE accounts SET status = ?1, message = ?2 WHERE provider = ?3 AND uid = ?4", rusqlite::params![status, message, provider, uid])?;
+        if n == 0 { anyhow::bail!("account not found"); }
+        Ok(())
+    }
+
     pub fn update_account_status(&self, provider: &str, uid: &str, status: &str, message: Option<&str>) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(

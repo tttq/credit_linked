@@ -50,6 +50,11 @@ fn fallback_uid(auth: &MiniMaxLiveAuth) -> String {
 fn auth_dir() -> std::path::PathBuf {
     let home = std::env::var("MINIMAX_HOME").ok().map(std::path::PathBuf::from)
         .or_else(dirs::home_dir).unwrap_or_default();
+    // The Code macOS client uses Application Support/MiniMax even when MINIMAX_HOME is set for CLI.
+    if let Some(root) = native_config_root() {
+        let auth_dir = root.join("auth/prod");
+        if auth_dir.exists() { return auth_dir; }
+    }
     
     // Try multiple possible paths (app data vs home dir)
     let candidates = vec![
@@ -71,10 +76,49 @@ fn auth_dir() -> std::path::PathBuf {
     home.join(".minimax").join("auth").join("prod")
 }
 
+/// Known Code application data roots, including the installed macOS layout.
+pub(crate) fn native_config_root() -> Option<std::path::PathBuf> {
+    let candidates = [
+        dirs::data_dir().map(|d| d.join("MiniMax")),
+        std::env::var("APPDATA").ok().map(|d| std::path::PathBuf::from(d).join("MiniMax")),
+    ];
+    candidates.into_iter().flatten().find(|p| p.join("minimax-agent-cn-config.json").is_file())
+}
+
+/// Read only the persistent device identity from the Code account configuration.
+/// The UUID is in sharedUser; do not use userID (it may differ from realUserID).
+pub fn local_device_id() -> Option<String> {
+    let path = native_config_root()?.join("minimax-agent-cn-config.json");
+    let mut root: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![&mut root];
+    while let Some(value) = pending.pop() {
+        if !seen.insert(value as *const _) { continue; }
+        match value {
+            Value::Object(map) => {
+                for key in ["device_id", "deviceId"] {
+                    if let Some(s) = map.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        return Some(s.to_owned());
+                    }
+                }
+                pending.extend(map.values_mut());
+            }
+            Value::Array(a) => pending.extend(a.iter_mut()),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// 读本机全部 MiniMax Code 登录态（auth.json records 里每条有效记录一条；
 /// 客户端支持多账号时 records 会有多个键）。
 pub fn read_all_live_auths() -> Vec<MiniMaxLiveAuth> {
     let root = auth_dir();
+    read_auths_from_root(&root)
+}
+
+/// 解析桌面端落盘格式；单独接收根目录用于离线回归，不触发登录或刷新。
+fn read_auths_from_root(root: &std::path::Path) -> Vec<MiniMaxLiveAuth> {
 
     debug_log::debug_log("MiniMax", &format!("Checking auth directory: {:?}", root));
 
@@ -103,7 +147,9 @@ pub fn read_all_live_auths() -> Vec<MiniMaxLiveAuth> {
 
                             // 单条记录缺字段只跳过它，不能短路整次扫描（旧实现用 `?`，
                             // 第一条记录不合法就直接返回 None → 后面的账号全部读不到）。
-                            let Some(token) = rec.get("accessToken").and_then(|t| t.as_str()) else {
+                            // 新旧桌面登录态：早期 CLI 记录用缩进/驼峰，当前桌面端使用
+                            // schemaVersion + 顶层 accessToken/refreshToken/expiresAtMs。
+                            let Some(token) = rec.get("accessToken").or_else(|| rec.get("access_token")).and_then(|t| t.as_str()) else {
                                 debug_log::debug_log("MiniMax", &format!("Record '{}' has no accessToken, skipping", key));
                                 continue;
                             };
@@ -115,10 +161,10 @@ pub fn read_all_live_auths() -> Vec<MiniMaxLiveAuth> {
 
                             debug_log::debug_log("MiniMax", &format!("Token length: {}", token.len()));
 
-                            let refresh = rec.get("refreshToken").and_then(|r| r.as_str())
+                            let refresh = rec.get("refreshToken").or_else(|| rec.get("refresh_token")).and_then(|r| r.as_str())
                                 .map(|s| s.trim().to_string())
                                 .filter(|s| !s.is_empty());
-                            let expires_ms = rec.get("expiresAtMs").and_then(|e| e.as_u64()).filter(|ms| *ms > 0);
+                            let expires_ms = rec.get("expiresAtMs").or_else(|| rec.get("expires_at_ms")).and_then(|e| e.as_u64()).filter(|ms| *ms > 0);
                             let expires = expires_ms.map(|ms| {
                                 let secs = ms / 1000;
                                 let days = (secs / 86400) as i64;
@@ -198,6 +244,12 @@ pub fn select_matching_live_auth<'a>(all: &'a [MiniMaxLiveAuth], cred: &Cred) ->
 /// 读取与指定账号匹配的本机登录态；没有可靠匹配时返回 None。
 pub fn find_matching_live_auth(cred: &Cred) -> Option<MiniMaxLiveAuth> {
     select_matching_live_auth(&read_all_live_auths(), cred).cloned()
+}
+
+/// Export only the exact matching native OAuth lease for the private Doubao browser.
+/// The lease stays in memory; never write cookies or tokens into the browser profile.
+pub fn local_bearer_for(c: &Cred) -> Option<String> {
+    find_matching_live_auth(c).map(|a| a.token).filter(|s| !s.trim().is_empty())
 }
 
 /// 直接转换为入库凭据。

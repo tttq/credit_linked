@@ -24,3 +24,5 @@ uuid = { version = "1", features = ["v4"] }
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 dirs = "5"
 async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }

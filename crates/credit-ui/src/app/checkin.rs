@@ -174,6 +174,7 @@ impl AppView {
                     )
                     .child(
                         h_flex().gap(px(6.))
+                            .when(a.provider == "doubao" && a.status == "needs-action", |el| el.child(Button::new(SharedString::from(format!("bind-{id_cknow}"))).label("官网登录").small().on_click(cx.listener(|this, _, _w, cx| this.login_doubao(cx)))))
                             .child(Button::new(SharedString::from(id_cknow))
                                 .label(t("checkin_now")).small()
                                 .on_click(cx.listener(move |this, _, _w, cx| {

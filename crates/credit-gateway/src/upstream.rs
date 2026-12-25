@@ -51,7 +51,7 @@ pub struct ModelInfo {
 pub type EventStream = std::pin::Pin<Box<dyn Stream<Item = Result<StreamEvent, String>> + Send>>;
 
 /// 非流式请求客户端：整体超时 300s（普通 JSON 请求）
-fn http_client() -> &'static reqwest::Client {
+pub(crate) fn http_client() -> &'static reqwest::Client {
     static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     C.get_or_init(|| {
         reqwest::Client::builder()
@@ -65,7 +65,7 @@ fn http_client() -> &'static reqwest::Client {
 /// 流式（SSE）请求客户端：**不能用整体 timeout**——timeout 覆盖整个响应体读取，
 /// 长回答/长时间思考会被拦腰截断（客户端表现为「只收到一点数据就断开」）。
 /// 这里只限制连接与「两次读取之间的空闲」，长流可以有任意总时长。
-fn stream_client() -> &'static reqwest::Client {
+pub(crate) fn stream_client() -> &'static reqwest::Client {
     static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     C.get_or_init(|| {
         reqwest::Client::builder()
@@ -78,7 +78,7 @@ fn stream_client() -> &'static reqwest::Client {
 }
 
 /// 字节流 → 统一 `Result<Bytes, String>`：让 SSE 泵不绑定具体 HTTP 客户端实现
-fn into_sse_stream(
+pub(crate) fn into_sse_stream(
     stream: impl Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
 ) -> std::pin::Pin<Box<dyn Stream<Item = Result<bytes::Bytes, String>> + Send>> {
     Box::pin(stream.map(|r| r.map_err(|e| e.to_string())))
@@ -110,7 +110,7 @@ fn truncate(s: &str, n: usize) -> String {
 }
 
 /// 发送请求并校验 HTTP 2xx；非 2xx 读 body 截断后拼错误信息
-async fn send_sse(req: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+pub(crate) async fn send_sse(req: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
     let resp = req.send().await.map_err(|e| format!("network: {e}"))?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
@@ -377,6 +377,18 @@ pub async fn trae_chat_stream(cred: &Cred, intl: bool, enterprise: bool, body: V
 enum SseKind {
     OpenAi,
     Trae,
+    /// Trae CN SOLO agent-v3 任务通道（thought/tool_call/turn_completion）
+    TraeAgent,
+}
+
+/// agent-v3 的 tool_call 聚合：参数按分片拼接，turn_completion 时统一产出
+#[derive(Debug, Clone, Default)]
+struct AgentCall {
+    /// 聚合键（id，缺 id 时 `name:<工具名>`）
+    key: String,
+    id: String,
+    name: String,
+    pieces: Vec<Value>,
 }
 
 /// SSE 泵：拉 chunk → 缓冲 → 逐条吐事件
@@ -389,12 +401,37 @@ struct Pump {
     /// 已收到结束事件（finish_reason / [DONE]）：之后最多再等 2s 收尾（usage 等），
     /// 上游不关闭连接也不会让客户端一直挂着（否则客户端会超时断开，表现为「只收到一点数据」）
     finished: bool,
+    /// agent-v3：按 id/name 聚合的工具调用
+    agent_calls: Vec<AgentCall>,
+    /// agent-v3：是否已产出过正文（决定空流是否算失败）
+    agent_text: bool,
+    /// agent-v3：turn_completion 里的 task_completion
+    agent_completed: Option<bool>,
+    /// agent-v3：turn_completion 的 finish_reason（stop/length/content_filter）
+    agent_finish: Option<String>,
+    /// agent-v3：请求声明的工具名（把模型直接调用的 `client_<name>` 还原成 `<name>`）
+    agent_declared: std::collections::HashSet<String>,
+    /// agent-v3：是否已收到 turn_completion（之后的事件忽略）
+    agent_done: bool,
 }
 
 impl Pump {
     /// 构造泵：绑定解析分支与原始字节流
     fn new(kind: SseKind, stream: impl Stream<Item = Result<bytes::Bytes, String>> + Send + 'static) -> Self {
-        Self { kind, buf: Vec::new(), queue: Default::default(), stream: Box::pin(stream), done: false, finished: false }
+        Self {
+            kind,
+            buf: Vec::new(),
+            queue: Default::default(),
+            stream: Box::pin(stream),
+            done: false,
+            finished: false,
+            agent_calls: Vec::new(),
+            agent_text: false,
+            agent_completed: None,
+            agent_finish: None,
+            agent_declared: Default::default(),
+            agent_done: false,
+        }
     }
     fn feed(&mut self, chunk: &[u8]) {
         self.buf.extend_from_slice(chunk);
@@ -416,8 +453,21 @@ impl Pump {
                     }
                 }
                 SseKind::Trae => {
-                    if let Some(ev) = decode_trae_event(&name, &data) {
-                        return Some(ev);
+                    // Trae 的 output 帧可能同时带思考与正文：一次解析出多个事件，
+                    // 其余入队，保证顺序且不丢内容。
+                    let evs = decode_trae_event(&name, &data);
+                    let mut it = evs.into_iter();
+                    if let Some(first) = it.next() {
+                        self.queue.extend(it);
+                        return Some(first);
+                    }
+                }
+                SseKind::TraeAgent => {
+                    let evs = self.decode_agent(&name, &data);
+                    let mut it = evs.into_iter();
+                    if let Some(first) = it.next() {
+                        self.queue.extend(it);
+                        return Some(first);
                     }
                 }
             }
@@ -445,6 +495,167 @@ impl Pump {
         let Ok(v) = serde_json::from_str::<Value>(data) else { return Vec::new() };
         parse_openai_chunk(&v)
     }
+    /// agent-v3 事件 → 统一事件。tool_call 先聚合，turn_completion 时一次性产出，
+    /// 与客户端一致（模型把工具参数按 key 分片发，拼完才是合法 JSON）。
+    fn decode_agent(&mut self, event: &str, data: &str) -> Vec<StreamEvent> {
+        if self.agent_done {
+            return Vec::new();
+        }
+        if data == "[DONE]" {
+            self.agent_done = true;
+            return self.flush_agent();
+        }
+        let Ok(d) = serde_json::from_str::<Value>(data) else {
+            return vec![StreamEvent::Error(
+                format!("Trae 主通道的 [{event}] 事件不是有效 JSON（{} 字节）", data.len()),
+                "format".into(),
+            )];
+        };
+        match event {
+            "error" => {
+                let code = match d.get("code") {
+                    Some(Value::Number(n)) => n.to_string(),
+                    Some(Value::String(s)) => s.clone(),
+                    _ => d.pointer("/error/code").and_then(|c| c.as_i64()).map(|c| c.to_string()).unwrap_or_default(),
+                };
+                let msg = d
+                    .get("message")
+                    .or_else(|| d.get("msg"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| d.pointer("/error/message").and_then(Value::as_str))
+                    .unwrap_or("Trae 主通道返回错误");
+                let code = if code.is_empty() { "-1".to_string() } else { code };
+                vec![StreamEvent::Error(
+                    format!("{msg} [event:error:{code}]"),
+                    code,
+                )]
+            }
+            "thought" | "output" | "message" => {
+                let mut out = Vec::new();
+                if let Some(r) = d.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    out.push(StreamEvent::Reasoning(r.to_string()));
+                }
+                // thought 事件：thought = 正文；output/message：response/content = 正文
+                let text = if event == "thought" {
+                    d.get("thought").and_then(Value::as_str).unwrap_or("")
+                } else {
+                    d.get("response").or_else(|| d.get("content")).and_then(Value::as_str).unwrap_or("")
+                };
+                if !text.is_empty() {
+                    self.agent_text = true;
+                    out.push(StreamEvent::Text(text.to_string()));
+                }
+                out
+            }
+            "tool_call" => {
+                let id = d
+                    .get("toolcall_id")
+                    .or_else(|| d.get("tool_call_id"))
+                    .or_else(|| d.get("toolCallId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = d
+                    .get("tool_name")
+                    .or_else(|| d.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if id.is_empty() && name.is_empty() {
+                    return Vec::new();
+                }
+                let key = if id.is_empty() { format!("name:{name}") } else { id.clone() };
+                let pos = match self.agent_calls.iter().position(|c| c.key == key) {
+                    Some(p) => p,
+                    None => {
+                        self.agent_calls.push(AgentCall { key, id: id.clone(), ..Default::default() });
+                        self.agent_calls.len() - 1
+                    }
+                };
+                let call = &mut self.agent_calls[pos];
+                if !name.is_empty() {
+                    call.name = name;
+                }
+                if let Some(args) = d.get("arguments").or_else(|| d.get("args")) {
+                    if !args.is_null() && args.as_str() != Some("") {
+                        call.pieces.push(args.clone());
+                    }
+                }
+                Vec::new()
+            }
+            "token_usage" => {
+                let u = d.get("usage").filter(|u| u.is_object()).unwrap_or(&d);
+                let input = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let output = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let total = u.get("total_tokens").and_then(Value::as_u64);
+                if input > 0 || output > 0 {
+                    vec![StreamEvent::Usage { input, output, total }]
+                } else {
+                    Vec::new()
+                }
+            }
+            "turn_completion" | "done" | "chat_done" => {
+                self.agent_done = true;
+                if let Some(done) = d.get("task_completion").and_then(Value::as_bool) {
+                    self.agent_completed = Some(done);
+                }
+                let finish = d
+                    .get("finish_reason")
+                    .or_else(|| d.get("stop_reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                self.agent_finish = match finish.as_str() {
+                    "length" | "max_tokens" => Some("length".into()),
+                    "content_filter" => Some("content_filter".into()),
+                    "" => None,
+                    _ => Some("stop".into()),
+                };
+                self.flush_agent()
+            }
+            // task_created / agent_identity / model_config / history / metadata 等是簿记事件
+            _ => Vec::new(),
+        }
+    }
+
+    /// 收尾：产出聚合后的工具调用 + Done；整轮无正文无调用 → 明确错误
+    fn flush_agent(&mut self) -> Vec<StreamEvent> {
+        let mut out = Vec::new();
+        let mut idx = 0u32;
+        let calls = std::mem::take(&mut self.agent_calls);
+        for c in calls {
+            if c.name.is_empty() {
+                continue;
+            }
+            let merged = merge_agent_args(&c.pieces);
+            let (name, args) = unwrap_agent_call(&c.name, merged, &self.agent_declared);
+            out.push(StreamEvent::ToolCall {
+                index: idx,
+                id: if c.id.is_empty() { None } else { Some(c.id) },
+                name: Some(name),
+                arguments: Some(serde_json::to_string(&args).unwrap_or_else(|_| "{}".into())),
+            });
+            idx += 1;
+        }
+        if idx == 0 && !self.agent_text {
+            let why = if self.agent_completed == Some(false) {
+                "Trae 主通道本轮未完成，且没有输出任何内容"
+            } else {
+                "Trae 主通道没有返回内容"
+            };
+            out.push(StreamEvent::Error(why.into(), "upstream".into()));
+            return out;
+        }
+        let finish = if idx > 0 {
+            "tool_calls".to_string()
+        } else {
+            self.agent_finish.clone().unwrap_or_else(|| "stop".into())
+        };
+        out.push(StreamEvent::Done { finish });
+        out
+    }
+
     /// 流结束后的残余帧
     fn take_tail(&mut self) -> Option<StreamEvent> {
         if let Some(ev) = self.queue.pop_front() {
@@ -456,10 +667,15 @@ impl Pump {
         let block = String::from_utf8_lossy(&self.buf).to_string();
         self.buf.clear();
         let (name, data) = parse_event_block(&block)?;
-        Some(match self.kind {
-            SseKind::OpenAi => self.decode_openai(&data).into_iter().next()?,
-            SseKind::Trae => decode_trae_event(&name, &data)?,
-        })
+        let evs = match self.kind {
+            SseKind::OpenAi => self.decode_openai(&data),
+            SseKind::Trae => decode_trae_event(&name, &data),
+            SseKind::TraeAgent => self.decode_agent(&name, &data),
+        };
+        let mut it = evs.into_iter();
+        let first = it.next();
+        self.queue.extend(it);
+        first
     }
 
 }
@@ -603,59 +819,65 @@ pub fn parse_openai_chunk(v: &Value) -> Vec<StreamEvent> {
 }
 
 /// Trae 事件（decodeTraeEvent 对齐）→ StreamEvent
-pub fn decode_trae_event(event_name: &str, data: &str) -> Option<StreamEvent> {
+/// Trae 的 output 帧可能同时带思考与正文，不能择一丢弃。返回的多个事件由 SSE 泵按序投递。
+pub fn decode_trae_event(event_name: &str, data: &str) -> Vec<StreamEvent> {
     if data == "[DONE]" {
-        return Some(StreamEvent::Done { finish: "stop".into() });
+        return vec![StreamEvent::Done { finish: "stop".into() }];
     }
-    let v: Value = serde_json::from_str(data).ok()?;
+    let Ok(v) = serde_json::from_str::<Value>(data) else {
+        return vec![StreamEvent::Error(format!("Trae 的 [{event_name}] SSE 事件不是有效 JSON（{} 字节）", data.len()), "format".into())];
+    };
+    let output = |v: &Value| {
+        let mut events = Vec::new();
+        if let Some(reasoning) = v.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            events.push(StreamEvent::Reasoning(reasoning.to_string()));
+        }
+        if let Some(text) = v.get("response").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            events.push(StreamEvent::Text(text.to_string()));
+        }
+        events
+    };
     match event_name {
         "request_wait_in_queue" => {
             let pos = v.get("position").and_then(|p| p.as_u64()).unwrap_or(0);
-            Some(StreamEvent::Error(format!("上游排队中（第 {pos} 位），请稍后重试"), "queue".into()))
+            vec![StreamEvent::Error(format!("上游排队中（第 {pos} 位），请稍后重试"), "queue".into())]
         }
-        "progress_notice" | "metadata" | "timing_cost" => None,
-        "token_usage" => Some(StreamEvent::Usage {
+        "progress_notice" | "metadata" | "timing_cost" => Vec::new(),
+        "token_usage" => vec![StreamEvent::Usage {
             input: v.get("prompt_tokens").and_then(|t| t.as_u64()).unwrap_or(0),
             output: v.get("completion_tokens").and_then(|t| t.as_u64()).unwrap_or(0),
             total: v.get("total_tokens").and_then(|t| t.as_u64()),
-        }),
-        "done" => Some(StreamEvent::Done {
+        }],
+        "done" => vec![StreamEvent::Done {
             finish: v.get("finish_reason").and_then(|f| f.as_str()).unwrap_or("stop").to_string(),
-        }),
+        }],
         "error" => {
-            let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
-            let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("").to_string();
+            let code = match v.get("code") {
+                Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_u64().map(|n| n.min(i64::MAX as u64) as i64)),
+                Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+                _ => None,
+            }.unwrap_or(-1);
+            let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
             let readable = match code {
+                1001 | 1002 | 1003 => "Trae 登录凭据无效或已过期".to_string(),
                 1005 => "该模型需要付费套餐".to_string(),
-                // 4011/4001 是限频/套餐类错误：换账号即可恢复。文案里带「额度」关键词，
-                // 让 wrap_quota_to_retry 的 is_quota_exhausted_msg 命中，转成可重试 Err
-                // 并自动换号重发（仅尚未产出内容时），而不是透传给客户端报「本轮运行失败」。
-                4011 | 4001 => "该账号被限频或不在套餐内（额度/限频类，已自动换账号重试）".to_string(),
-                _ => format!("上游错误 code={code}: {msg}"),
+                // 4011/4001 不能用“余额不足”代替；保留明确提示供真实原因排查。
+                4011 => "该账号被 Trae 辅助接口限流（4011）".to_string(),
+                4001 => "Trae 不接受本次请求参数或模型配置（4001）".to_string(),
+                _ => format!("Trae 上游错误 code={code}: {msg}"),
             };
-            Some(StreamEvent::Error(readable, code.to_string()))
+            vec![StreamEvent::Error(format!("{readable} [{event_name}:{code}]"), code.to_string())]
         }
-        "output" => {
-            let reasoning = v.get("reasoning_content").and_then(|r| r.as_str()).unwrap_or("");
-            let text = v.get("response").and_then(|r| r.as_str()).unwrap_or("");
-            // reasoning 优先（同一帧两者都有时先吐思考）
-            if !reasoning.is_empty() {
-                Some(StreamEvent::Reasoning(reasoning.to_string()))
-            } else if !text.is_empty() {
-                Some(StreamEvent::Text(text.to_string()))
-            } else {
-                None
-            }
-        }
+        "output" => output(&v),
+        "error_event" => Vec::new(),
         _ => {
-            // 未命名事件兜底
-            let reasoning = v.get("reasoning_content").and_then(|r| r.as_str()).unwrap_or("");
-            let text = v.get("response").and_then(|r| r.as_str()).unwrap_or("");
-            if !reasoning.is_empty() {
-                Some(StreamEvent::Reasoning(reasoning.to_string()))
-            } else if !text.is_empty() {
-                Some(StreamEvent::Text(text.to_string()))
-            } else { v.get("finish_reason").and_then(|f| f.as_str()).map(|fr| StreamEvent::Done { finish: fr.to_string() }) }
+            let mut events = output(&v);
+            if events.is_empty() {
+                if let Some(finish) = v.get("finish_reason").and_then(Value::as_str) {
+                    events.push(StreamEvent::Done { finish: finish.to_string() });
+                }
+            }
+            events
         }
     }
 }
@@ -812,7 +1034,132 @@ pub fn parse_trae_sse(stream: impl Stream<Item = Result<bytes::Bytes, String>> +
     pump_stream(SseKind::Trae, Box::pin(stream))
 }
 
+/// Trae CN 主通道（agent-v3 任务）SSE → 统一事件流。
+/// `declared` 是本次请求声明的工具名，用于把 `client_<name>` 还原成 `<name>`。
+pub fn parse_trae_agent_sse(
+    stream: impl Stream<Item = Result<bytes::Bytes, String>> + Send + 'static,
+    declared: std::collections::HashSet<String>,
+) -> EventStream {
+    let mut p = Pump::new(SseKind::TraeAgent, Box::pin(stream));
+    p.agent_declared = declared;
+    Box::pin(futures_util::stream::unfold(p, |mut p| async move {
+        loop {
+            if let Some(ev) = p.pop() {
+                if matches!(ev, StreamEvent::Done { .. }) {
+                    p.finished = true;
+                }
+                return Some((Ok(ev), p));
+            }
+            if p.done {
+                return p.take_tail().map(|ev| (Ok(ev), p));
+            }
+            let next = if p.finished {
+                match tokio::time::timeout(Duration::from_millis(2000), p.stream.next()).await {
+                    Ok(v) => v,
+                    Err(_) => return p.take_tail().map(|ev| (Ok(ev), p)),
+                }
+            } else {
+                p.stream.next().await
+            };
+            match next {
+                Some(Ok(chunk)) => p.feed(&chunk),
+                Some(Err(e)) => return Some((Err(stream_error_message(&e)), p)),
+                None => {
+                    p.done = true;
+                    if let Some(ev) = p.take_tail() {
+                        return Some((Ok(ev), p));
+                    }
+                    return None;
+                }
+            }
+        }
+    }))
+}
 
+/// agent tool_call 参数分片合并：字符串按「完整前缀替换 / 否则追加」，其它值取最新。
+fn merge_agent_args(pieces: &[Value]) -> Value {
+    let mut order: Vec<String> = Vec::new();
+    let mut acc: std::collections::HashMap<String, (String, Value)> = std::collections::HashMap::new();
+    for p in pieces {
+        let obj: Value = match p {
+            Value::String(s) => match serde_json::from_str::<Value>(s) {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+            v => v.clone(),
+        };
+        let Some(map) = obj.as_object() else { continue };
+        for (k, v) in map {
+            let entry = acc.entry(k.clone()).or_insert_with(|| {
+                order.push(k.clone());
+                (String::new(), Value::Null)
+            });
+            if let Some(s) = v.as_str() {
+                if s.is_empty() {
+                    continue;
+                }
+                if entry.0.is_empty() || s.starts_with(entry.0.as_str()) {
+                    entry.0 = s.to_string();
+                } else {
+                    entry.0.push_str(s);
+                }
+            } else {
+                entry.1 = v.clone();
+            }
+        }
+    }
+    let mut out = serde_json::Map::new();
+    for k in order {
+        if let Some((s, raw)) = acc.remove(&k) {
+            if !s.is_empty() {
+                out.insert(k, Value::String(s));
+            } else if !raw.is_null() {
+                out.insert(k, raw);
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// `run_mcp` 包装调用拆回真正被调用的工具（`client_<name>` → `<name>`）。
+fn unwrap_agent_call(
+    name: &str,
+    args: Value,
+    declared: &std::collections::HashSet<String>,
+) -> (String, Value) {
+    // 模型有时直接调 `client_<name>`（工具的 full_label），声明里有原名就还原
+    if let Some(stripped) = name.strip_prefix("client_") {
+        if declared.contains(stripped) {
+            return (stripped.to_string(), args);
+        }
+    }
+    if name != "run_mcp" || !args.is_object() {
+        return (name.to_string(), if args.is_object() { args } else { json!({}) });
+    }
+    let mut inner = args
+        .get("tool_name")
+        .or_else(|| args.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if inner.is_empty() {
+        return (name.to_string(), args);
+    }
+    if let Some(stripped) = inner.strip_prefix("client_") {
+        if declared.is_empty() || declared.contains(stripped) {
+            inner = stripped.to_string();
+        }
+    }
+    let mut a = args.get("args").or_else(|| args.get("arguments")).cloned().unwrap_or_else(|| json!({}));
+    if let Some(s) = a.as_str() {
+        a = serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({ "arguments": s }));
+    }
+    if !a.is_object() {
+        a = json!({});
+    }
+    (inner, a)
+}
 // ============================ ZCode（智谱） ============================
 
 /// 智谱模型清单。
@@ -2653,5 +3000,72 @@ mod stream_tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0, "业务错误不应重试");
         assert_eq!(errs, 1);
+    }
+}
+
+#[cfg(test)]
+mod agent_v3_tests {
+    use super::*;
+
+    #[test]
+    fn merges_piecewise_tool_arguments() {
+        // 实测：模型按 key 分片发，字符串可能是「完整前缀」或「增量」
+        let pieces = vec![
+            json!({"path": "/tmp"}),
+            json!({"path": "/tmp/a.txt"}),
+            json!({"limit": 10}),
+        ];
+        let v = merge_agent_args(&pieces);
+        assert_eq!(v["path"], "/tmp/a.txt");
+        assert_eq!(v["limit"], 10);
+    }
+
+    #[test]
+    fn unwrap_run_mcp_and_client_prefix() {
+        let mut declared = std::collections::HashSet::new();
+        declared.insert("read".to_string());
+        let (n, a) = unwrap_agent_call(
+            "run_mcp",
+            json!({"server_name":"client","tool_name":"client_read","args":{"path":"/x"}}),
+            &declared,
+        );
+        assert_eq!(n, "read");
+        assert_eq!(a["path"], "/x");
+        let (n2, _) = unwrap_agent_call("client_read", json!({"path":"/x"}), &declared);
+        assert_eq!(n2, "read");
+    }
+
+    #[test]
+    fn agent_turn_emits_one_tool_call_and_done() {
+        let stream = futures_util::stream::empty::<Result<bytes::Bytes, String>>();
+        let mut p = Pump::new(SseKind::TraeAgent, Box::pin(stream));
+        p.agent_declared.insert("read".into());
+        let evs = p.decode_agent(
+            "tool_call",
+            r#"{"toolcall_id":"c1","tool_name":"client_read","arguments":{"path":"/tmp/a.txt"}}"#,
+        );
+        assert!(evs.is_empty(), "tool_call 只聚合，不立即下发");
+        let evs = p.decode_agent("turn_completion", r#"{"task_completion":true}"#);
+        assert_eq!(evs.len(), 2);
+        match &evs[0] {
+            StreamEvent::ToolCall { id, name, arguments, .. } => {
+                assert_eq!(id.as_deref(), Some("c1"));
+                assert_eq!(name.as_deref(), Some("read"));
+                let a: Value = serde_json::from_str(arguments.as_deref().unwrap()).unwrap();
+                assert_eq!(a["path"], "/tmp/a.txt");
+            }
+            other => panic!("期望 ToolCall，得到 {other:?}"),
+        }
+        assert!(matches!(&evs[1], StreamEvent::Done { finish } if finish == "tool_calls"));
+    }
+
+    #[test]
+    fn agent_thought_carries_text_and_reasoning() {
+        let stream = futures_util::stream::empty::<Result<bytes::Bytes, String>>();
+        let mut p = Pump::new(SseKind::TraeAgent, Box::pin(stream));
+        let evs = p.decode_agent("thought", r#"{"reasoning_content":"We need","thought":"pong"}"#);
+        assert_eq!(evs.len(), 2);
+        assert!(matches!(&evs[0], StreamEvent::Reasoning(r) if r == "We need"));
+        assert!(matches!(&evs[1], StreamEvent::Text(t) if t == "pong"));
     }
 }

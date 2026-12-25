@@ -85,12 +85,20 @@ fn test_parse_openai_chunk() {
 #[test]
 fn test_decode_trae_event() {
     use credit_gateway::upstream::decode_trae_event;
-    let ev = decode_trae_event("output", r#"{"response": "hi", "reasoning_content": "think"}"#).unwrap();
-    assert!(matches!(ev, credit_gateway::upstream::StreamEvent::Reasoning(_)));
-    let ev2 = decode_trae_event("token_usage", r#"{"prompt_tokens": 5, "completion_tokens": 7}"#).unwrap();
-    assert!(matches!(ev2, credit_gateway::upstream::StreamEvent::Usage { .. }));
-    let ev3 = decode_trae_event("error", r#"{"code": 1005}"#).unwrap();
-    assert!(matches!(ev3, credit_gateway::upstream::StreamEvent::Error(_, _)));
+    let evs = decode_trae_event("output", r#"{"response": "hi", "reasoning_content": "think"}"#);
+    assert_eq!(evs.len(), 2);
+    assert!(matches!(evs[0], credit_gateway::upstream::StreamEvent::Reasoning(_)));
+    assert!(matches!(evs[1], credit_gateway::upstream::StreamEvent::Text(_)));
+    let evs2 = decode_trae_event("token_usage", r#"{"prompt_tokens": 5, "completion_tokens": 7}"#);
+    assert!(matches!(evs2[0], credit_gateway::upstream::StreamEvent::Usage { .. }));
+    let evs3 = decode_trae_event("error", r#"{"code": 1005}"#);
+    assert!(matches!(evs3[0], credit_gateway::upstream::StreamEvent::Error(_, _)));
+    // 4011 业务码必须原样带出（路由层靠 code 判「限流→冷却换号」，不能依赖中文文案）
+    let evs4 = decode_trae_event("error", r#"{"code": 4011, "message": "rate limited"}"#);
+    match &evs4[0] {
+        credit_gateway::upstream::StreamEvent::Error(_, code) => assert_eq!(code, "4011"),
+        other => panic!("期望 Error，得到 {other:?}"),
+    }
 }
 
 #[test]

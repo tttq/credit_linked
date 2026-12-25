@@ -354,6 +354,7 @@ pub const ZH: &[(&str, &str)] = &[
     ("auth_link_ready", "授权链接已生成（5 分钟内有效）："),
     ("waiting_auth", "等待授权完成…"),
     ("login_ok", "✔ 登录成功："),
+    ("manual_check", "需确认/处理数"),
     ("auth_timeout", "授权已超时，请重新发起"),
     ("login_failed", "授权失败"),
     ("login_retry_hint", "可关闭本窗口后重新点击平台卡片上的登录按钮再试一次。"),

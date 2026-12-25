@@ -15,6 +15,11 @@ use gpui_kit::*;
 // 动作方法：全部业务交互（backend 调用一律经 backend::bg 派发到全局 runtime）
 // =====================================================================
 impl AppView {
+    /// 在应用内开的独立可见配置上完成官网登录；绑定后仍需手动查一次页面状态。
+    pub fn login_doubao(&mut self, cx: &mut Context<Self>) {
+        // 复用通用登录轮询：轮询会实际读取专用窗口里的豆包网页会话，登录成功后自动绑定。
+        self.start_login("doubao", cx);
+    }
     pub fn checkin_all(&mut self, cx: &mut Context<Self>) {
         self.toast(t("checkin_running"), cx);
         cx.spawn(async move |this, cx| {
@@ -26,8 +31,10 @@ impl AppView {
                         let results = res.get("results").and_then(|x| x.as_array()).cloned().unwrap_or_default();
                         let ok = results.iter().filter(|x| x.get("status").and_then(|s| s.as_str()) == Some("success")).count();
                         let al = results.iter().filter(|x| x.get("status").and_then(|s| s.as_str()) == Some("already")).count();
+                        let pending = results.iter().filter(|x| x.get("status").and_then(|s| s.as_str()) == Some("needs-action")).count();
                         let bad = results.iter().filter(|x| x.get("status").and_then(|s| s.as_str()) == Some("failed")).count();
-                        v.toast(tf("checkin_done_stats", &[("ok", ok.to_string()), ("al", al.to_string()), ("bad", bad.to_string())]), cx);
+                        let summary = tf("checkin_done_stats", &[("ok", ok.to_string()), ("al", al.to_string()), ("bad", bad.to_string())]);
+                        v.toast(if pending > 0 { format!("{summary} · {} {pending}", t("manual_check")) } else { summary }, cx);
                     }
                     Err(e) => v.toast(format!("{}{}", t("checkin_failed"), e), cx),
                 }
@@ -48,7 +55,7 @@ impl AppView {
                             let amount = o.get("amount").and_then(|a| a.as_f64());
                             let msg = o.get("message").and_then(|m| m.as_str()).unwrap_or("");
                             let mut text = match status {
-                                "success" => format!("{} +{}", t("claim_ok"), amount.map(crate::i18n::fmt_num).unwrap_or_default()),
+                                "success" => match amount { Some(n) => format!("{} +{}", t("claim_ok"), crate::i18n::fmt_num(n)), None => t("claim_ok").to_string() },
                                 "already" => t("already_claimed").to_string(),
                                 s => s.to_string(),
                             };
@@ -144,8 +151,8 @@ impl AppView {
             if let Ok(res) = r {
                 let sid = res.get("sessionId").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let url = res.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                // Chrome/Edge app 模式小窗（480×680 无地址栏）；退回系统浏览器时也能用（引号已修复）
-                let _ = backend::bg(async move { backend::login_open_window(url).await }).await;
+                // Doubao owns its visible, private browser; do not open a second throwaway generic window.
+                if provider != "doubao" { let _ = backend::bg(async move { backend::login_open_window(url).await }).await; }
                 // 轮询至终态（sleep 放进 runtime，避免阻塞 gpui 执行器）
                 loop {
                     let sid_loop = sid.clone();
@@ -164,7 +171,7 @@ impl AppView {
                     } else { done = true; }
                     if done {
                         // 终态：自动关闭登录小窗（成功取到凭据 / 失败 / 超时都关）
-                        let _ = backend::bg(async { backend::login_close_window().await }).await;
+                        if provider != "doubao" { let _ = backend::bg(async { backend::login_close_window().await }).await; }
                     }
                     let poll_v = poll.ok();
                     this.update(cx, move |v, cx| {
@@ -176,8 +183,10 @@ impl AppView {
                                     a.get("provider").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                                     a.get("uid").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                                 )).unwrap_or_default();
-                                v.toast(tf("login_ok_toast", &[("n", name)]), cx);
-                                if !prov2.is_empty() {
+                                if provider == "doubao" {
+                                    v.toast("豆包网页登录已确认；每日签到需在豆包电脑版完成，网页端可查询额度", cx);
+                                } else { v.toast(tf("login_ok_toast", &[("n", name)]), cx); }
+                                if provider != "doubao" && !prov2.is_empty() {
                                     cx.spawn(async move |this, cx| {
                                         let _ = backend::bg(async move { backend::quota_refresh(prov2, uid2).await }).await;
                                         this.update(cx, |v, cx| v.refresh_all(cx)).ok();

@@ -53,8 +53,8 @@ impl PlatformError {
     /// 从响应体提取 (code, msg) 构造 BUSINESS 错误（保留原码原文用于展示/透传）。
     pub fn business_of(v: &serde_json::Value) -> Self {
         PlatformError::Business {
-            code: v.get("code").cloned().unwrap_or(serde_json::Value::Null),
-            message: v.get("msg").and_then(|m| m.as_str()).unwrap_or("").to_string(),
+            code: v.get("code").or_else(|| v.pointer("/base_resp/status_code")).cloned().unwrap_or(serde_json::Value::Null),
+            message: v.get("msg").or_else(|| v.get("message")).and_then(|m| m.as_str()).or_else(|| v.pointer("/base_resp/status_msg").and_then(|m| m.as_str())).unwrap_or("").to_string(),
         }
     }
 }

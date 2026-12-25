@@ -124,6 +124,7 @@ pub fn st_kind(s: &str) -> (&'static str, &'static str) {
         "success" | "already" => ("ok", "st_success"),
         "failed" | "auth-expired" => ("bad", "st_failed"),
         "pending" | "needs-action" => ("warn", "st_pending"),
+        "no-activity" => ("idle", "st_no_activity"),
         _ => ("idle", "st_idle"),
     }
 }

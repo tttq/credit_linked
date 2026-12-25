@@ -918,7 +918,7 @@ async fn chat_completions(
             }
         }
         if !rule.account.is_empty() {
-            pinned_account = st.router.account_by_ref(&rule.account);
+            pinned_account = st.router.account_by_ref(platform, &rule.account);
         }
     }
 
@@ -1038,20 +1038,7 @@ async fn chat_completions(
                 //   `STS5.1806 refresh token 已被使用`
                 // - 通用 401 / Unauthorized / invalid access token / token expired
                 // - MiniMax/Trae/WorkBuddy 的 登录失效 / 令牌已过期
-                let is_auth = code == "auth"
-                    || msg.contains("401")
-                    || msg.contains("403")
-                    || msg.contains("Unauthorized")
-                    || msg.contains("令牌已过期")
-                    || msg.contains("登录已失效")
-                    || msg.contains("AUTH:")
-                    || msg.contains("1806")
-                    || msg.contains("APIG.0301")
-                    || msg.contains("APIG.0602")
-                    || msg.contains("invalid access token")
-                    || msg.contains("token has expired")
-                    || msg.contains("token expired")
-                    || msg.contains("decrypt token fail");
+                let is_auth = looks_like_auth_error(platform, code, msg);
                 // 走智谱开放平台 API Key 通道时不触发「客户端令牌自愈」：
                 // 该通道的 401 是 API Key 本身无效，重扫本机/拉起 ZCode 客户端都无济于事。
                 let api_key_channel = platform == Platform::Zcode && upstream::zcode_env_api_key().is_some();
@@ -1109,14 +1096,14 @@ async fn chat_completions(
                     // 与 ZCode 账号无关：既不标账号 failed、也不做换号/退避重试（重试必然同样失败）。
                     let api_key_failure = platform == Platform::Zcode
                         && msg.contains("ZCode(API Key)");
-                    // 额度耗尽也视作可切换（各平台错误文案不一）
-                    let quota_exhausted = is_quota_exhausted_msg(&msg);
+                    // 额度/限频类也视作可切换（各平台错误文案与业务码不一）
+                    let quota_exhausted = is_account_unavailable(platform, &code, &msg);
                     let failover_worthy = !api_key_failure
                         && (code == "auth" || code == "rate" || code == "network" || code == "upstream" || quota_exhausted);
                     if quota_exhausted && !api_key_failure {
                         // 额度类：**不标 failed**（账号健康，只是当天用完），改为冷却 + 换号。
                         // 标 failed 会让账号在本机长期不可用，属于误伤。
-                        let key = format!("{}:{}", attempt_cred.provider, attempt_cred.uid);
+                        let key = quota_key(platform, &attempt_cred.uid);
                         let d = mark_quota_cooldown(&key);
                         eprintln!(
                             "[gateway] 账号 {} 当日额度/计费次数已耗尽，进入 {} 分钟冷却并切换到其它账号",
@@ -1133,7 +1120,7 @@ async fn chat_completions(
                         if selected == cur_ref || selected.is_empty() {
                             if let Some(next) = creds.iter().find(|c| {
                                 let r = format!("{}:{}", c.provider, c.uid);
-                                let pk = format!("{}:{}", platform.as_str(), c.uid);
+                                let pk = quota_key(platform, &c.uid);
                                 r != cur_ref && !c.token.is_empty() && !quota_cooldown_active(&pk)
                             }) {
                                 let next_ref = format!("{}:{}", next.provider, next.uid);
@@ -1144,9 +1131,7 @@ async fn chat_completions(
                     }
                     let mut final_msg = msg.clone();
                     // 凭据类平台 + 认证类错误：补一句可执行指引（自愈已尝试拉起客户端）
-                    let auth_like = code == "auth" || msg.contains("401") || msg.contains("Unauthorized")
-                        || msg.contains("令牌已过期") || msg.contains("AUTH:") || msg.contains("1806")
-                        || msg.contains("APIG.0602");
+                    let auth_like = looks_like_auth_error(platform, &code, &msg);
                     if auth_like {
                         final_msg = match platform {
                             // API Key 通道的 401 与客户端令牌无关，不要加误导性提示
@@ -1176,6 +1161,72 @@ async fn chat_completions(
     err_response(StatusCode::BAD_GATEWAY, &code, &msg)
 }
 
+/// 额度冷却键：统一 `platform.as_str():uid`。
+///
+/// **不能用 `cred.provider`**：TraeIntl 的 provider 是 `trae-intl`，而
+/// `Platform::TraeIntl.as_str()` 是 `trae-global` —— 写入与读取键不一致时冷却彻底失效，
+/// intl 账号会被反复打到 4011。
+fn quota_key(platform: Platform, uid: &str) -> String {
+    format!("{}:{}", platform.as_str(), uid)
+}
+
+/// 平台业务码中属于「账号当前不可用、但账号本身健康」的集合。
+///
+/// 这类错误必须走「冷却 + 换号」，**绝不能标 failed**：账号没坏，换号或等限流窗口过去即可恢复。
+fn is_account_unavailable_code(platform: Platform, code: &str) -> bool {
+    match platform {
+        // Trae：4011 = 该账号被按账号限流（辅助通道/主通道都可能给）。
+        // 4001（参数/模型配置不接受）不是账号级问题，不能冷却账号，故不在列。
+        Platform::Trae | Platform::TraeEnterprise | Platform::TraeIntl => code == "4011",
+        // Qoder：110 = todayUsageLimitExceeded
+        Platform::Qoder => code == "110",
+        _ => false,
+    }
+}
+
+/// 「额度/限频/套餐不含」统一判定：业务码优先，文案兜底。
+fn is_account_unavailable(platform: Platform, code: &str, msg: &str) -> bool {
+    if matches!(platform, Platform::Trae | Platform::TraeEnterprise | Platform::TraeIntl)
+        && msg.contains("4011")
+    {
+        return true;
+    }
+    is_account_unavailable_code(platform, code) || is_quota_exhausted_msg(msg)
+}
+
+/// 凭据/登录态错误判定。
+///
+/// **必须先排除业务码再做 `"401"` 文本匹配**：Trae 4011 的文案里含子串 `"401"`，
+/// 旧逻辑会把「限流」误判成登录失效 → 触发凭据自愈，并把健康账号标成 failed（双重误伤）。
+fn looks_like_auth_error(platform: Platform, code: &str, msg: &str) -> bool {
+    if matches!(platform, Platform::Trae | Platform::TraeEnterprise | Platform::TraeIntl) {
+        // 4011/4001 可能以 HTTP 403/200 信封出现，文案里也带 `code:4011`：
+        // 必须先按业务码排除，否则 "401" 子串会把限流误判成登录失效。
+        if msg.contains("4011") || msg.contains("4001") {
+            return false;
+        }
+        match code {
+            // 1001/1002/1003：Trae 登录凭据无效或已过期
+            "1001" | "1002" | "1003" => return true,
+            _ => {}
+        }
+    }
+    code == "auth"
+        || msg.contains("401")
+        || msg.contains("403")
+        || msg.contains("Unauthorized")
+        || msg.contains("令牌已过期")
+        || msg.contains("登录已失效")
+        || msg.contains("AUTH:")
+        || msg.contains("1806")
+        || msg.contains("APIG.0301")
+        || msg.contains("APIG.0602")
+        || msg.contains("invalid access token")
+        || msg.contains("token has expired")
+        || msg.contains("token expired")
+        || msg.contains("decrypt token fail")
+}
+
 /// 判断一条上游错误是否是「账号当日额度/计费次数耗尽」。
 ///
 /// 与「账号坏了」必须分开处理：额度耗尽时账号本身健康，只是当天用完，
@@ -1192,7 +1243,7 @@ fn is_quota_exhausted_msg(msg: &str) -> bool {
         || m.contains("personalcreditsdrainedout")
         || m.contains("billinggroupcreditslimitreached")
         || m.contains("vela free limit") // 119 velaModelFreeLimitReached
-        || msg.contains("额度") || msg.contains("余额不足") || msg.contains("限频") // Trae 4011/4001：限频/套餐类，换账号即可恢复
+        || msg.contains("额度") || msg.contains("余额不足") || msg.contains("限频") || msg.contains("限流") // Trae 4011/4001：限频/限流/套餐类，换账号即可恢复
         || m.contains("insufficient_balance")
         || m.contains("quota exhausted")
         || m.contains("rate_limit")
@@ -1240,7 +1291,7 @@ fn order_by_quota_cooldown(platform: Platform, creds: Vec<Cred>, pinned: bool) -
     let mut hot: Vec<Cred> = Vec::new();
     let mut cold: Vec<Cred> = Vec::new();
     for c in creds {
-        let key = format!("{}:{}", platform.as_str(), c.uid);
+        let key = quota_key(platform, &c.uid);
         if quota_cooldown_active(&key) { cold.push(c) } else { hot.push(c) }
     }
     if hot.is_empty() {
@@ -1291,7 +1342,7 @@ async fn dispatch_stream(
             if c.uid == cred.uid || c.token.is_empty() {
                 continue;
             }
-            let k = format!("{}:{}", platform.as_str(), c.uid);
+            let k = quota_key(platform, &c.uid);
             if !quota_cooldown_active(&k) {
                 v.push(c.clone());
             }
@@ -1314,7 +1365,7 @@ async fn dispatch_stream(
         let mut pick: Option<Cred> = None;
         for off in 0..pool.len() {
             let c = pool[(base + off) % pool.len()].clone();
-            let k = format!("{}:{}", platform.as_str(), c.uid);
+            let k = quota_key(platform, &c.uid);
             if pick.is_none() {
                 pick = Some(c.clone());
             }
@@ -1352,14 +1403,16 @@ async fn dispatch_stream(
 /// 转成带 [`upstream::STREAM_QUOTA_PREFIX`] 的 `Err` 后，`retry_stream_with`
 /// 会在**尚未产出内容**时自动换账号重发，用户无感。
 fn wrap_quota_to_retry(stream: EventStream, platform: Platform, uid: &str) -> EventStream {
-    let key = format!("{}:{}", platform.as_str(), uid);
+    let key = quota_key(platform, uid);
     Box::pin(stream.map(move |ev| match ev {
-        Ok(upstream::StreamEvent::Error(msg, _code)) if is_quota_exhausted_msg(&msg) => {
+        Ok(upstream::StreamEvent::Error(msg, code))
+            if is_account_unavailable(platform, &code, &msg) =>
+        {
             if !quota_cooldown_active(&key) {
                 let d = mark_quota_cooldown(&key);
                 eprintln!(
-                    "[gateway] 账号 {} 当日额度已耗尽（流内错误），进入 {} 分钟冷却并自动换号重发",
-                    key, d.as_secs() / 60
+                    "[gateway] 账号 {} 被上游限流/额度耗尽（code={}），进入 {} 分钟冷却并自动换号重发",
+                    key, code, d.as_secs() / 60
                 );
             }
             Err(format!("{}{}", upstream::STREAM_QUOTA_PREFIX, msg))
@@ -1425,18 +1478,59 @@ async fn dispatch_once(
             for f in ["solo_work_lite", "solo_work_remote", "chat_v3", "solo_coder", "solo_agent_remote"] {
                 if !funcs.iter().any(|x| x == f) { funcs.push(f.to_string()); }
             }
+            // 主通道（agent-v3 任务）：仅 CN 消费级账号。此前主通道成功过的账号 1 小时内优先，
+            // 避免每次都先撞一次 4011；失败则回退辅助通道。
+            let agent_eligible = !intl && !enterprise && crate::trae_agent::messages_supported(messages);
+            if agent_eligible && crate::trae_agent::prefers_agent(cred) {
+                if let Some(b) = crate::trae_agent::agent_request(cred, model, messages, system, tools, tool_choice, reasoning_effort) {
+                    match crate::trae_agent::task_stream(cred, &b).await {
+                        Ok(s) => return Ok(s),
+                        Err(e) => eprintln!("[gateway] Trae 主通道失败，回退辅助通道：{e}"),
+                    }
+                }
+            }
             let mut last: Result<EventStream, (String, String)> =
                 Err(("upstream".to_string(), "trae: no attempt".to_string()));
+            // 4011 也可能在建流阶段以 HTTP 403/400 信封返回：主通道只尝试一次
             for f in funcs {
                 let mut body = crate::protocol::trae_chat_body(messages, system, model, &f, max_tokens, reasoning_effort, enterprise);
                 crate::protocol::attach_trae_tools(&mut body, tools);
                 match upstream::trae_chat_stream(cred, intl, enterprise, body).await {
-                    Ok(s) => return Ok(s),
+                    Ok(s) => {
+                        if !agent_eligible {
+                            return Ok(s);
+                        }
+                        // 4011 是 HTTP 200 的流内错误：在流里拦截并同请求切主通道
+                        let agent_body = crate::trae_agent::agent_request(cred, model, messages, system, tools, tool_choice, reasoning_effort);
+                        let cred2 = cred.clone();
+                        return Ok(crate::trae_agent::with_agent_fallback(s, cred.clone(), move || {
+                            let cred3 = cred2.clone();
+                            let body3 = agent_body.clone();
+                            Box::pin(async move {
+                                let b = body3.ok_or_else(|| "主通道请求构造失败（含图片或空对话）".to_string())?;
+                                crate::trae_agent::task_stream(&cred3, &b).await
+                            }) as crate::trae_agent::AgentStreamFut
+                        }));
+                    }
                     Err(e) => {
                         // 4001 = function/config_name 不匹配，换下一个 function；其它错误立即返回
                         if e.contains("4001") || e.contains("config_name") {
                             last = Err(("upstream".to_string(), e));
                             continue;
+                        }
+                        // 建流阶段就 4011（如 HTTP 403 {"code":4011}）：同请求切主通道
+                        if agent_eligible && e.contains("4011") {
+                            if let Some(b) = crate::trae_agent::agent_request(cred, model, messages, system, tools, tool_choice, reasoning_effort) {
+                                match crate::trae_agent::task_stream(cred, &b).await {
+                                    Ok(s) => {
+                                        crate::trae_agent::mark_agent_ok(cred);
+                                        return Ok(s);
+                                    }
+                                    Err(e2) => {
+                                        return Err(("upstream".to_string(), format!("{e}（主通道也失败：{e2}）")));
+                                    }
+                                }
+                            }
                         }
                         return Err(("upstream".to_string(), e));
                     }
@@ -2251,5 +2345,116 @@ mod tool_args_tests {
             other => panic!("期望 ToolCall，得到 {other:?}"),
         };
         assert_eq!(args, r#"{"name": "novel-comic-drama"}"#);
+    }
+}
+#[cfg(test)]
+mod route_quota_tests {
+    use super::{is_account_unavailable, looks_like_auth_error, quota_key};
+    use crate::protocol::Platform;
+
+    #[test]
+    fn trae_4011_is_throttle_not_auth() {
+        let msg = "该账号被 Trae 辅助接口限流（4011） [error:4011]";
+        // 4011 必须走「冷却 + 换号」
+        assert!(is_account_unavailable(Platform::Trae, "4011", msg));
+        assert!(is_account_unavailable(Platform::TraeIntl, "4011", msg));
+        // 且绝不能被 "401" 子串带进凭据自愈分支
+        assert!(!looks_like_auth_error(Platform::Trae, "4011", msg));
+    }
+
+    #[test]
+    fn trae_auth_codes_still_heal() {
+        let msg = "Trae 登录凭据无效或已过期 [error:1001]";
+        assert!(looks_like_auth_error(Platform::Trae, "1001", msg));
+        // 通用 401 文案仍要自愈
+        assert!(looks_like_auth_error(Platform::WorkBuddy, "auth", "HTTP 401 Unauthorized"));
+        assert!(looks_like_auth_error(Platform::Qoder, "upstream", "401 Unauthorized"));
+    }
+
+    #[test]
+    fn trae_4001_is_not_quota_and_not_auth() {
+        let msg = "Trae 不接受本次请求参数或模型配置（4001）";
+        // 4001 是参数/模型配置问题：换号也没用，不能冷却账号
+        assert!(!is_account_unavailable(Platform::Trae, "4001", msg));
+        assert!(!looks_like_auth_error(Platform::Trae, "4001", msg));
+    }
+
+    #[test]
+    fn qoder_110_is_unavailable_by_code() {
+        // 文案缺失时也必须靠业务码命中（不能再依赖中文关键词）
+        assert!(is_account_unavailable(Platform::Qoder, "110", "Billing daily count exceeded"));
+        assert!(is_account_unavailable(Platform::Qoder, "110", ""));
+    }
+
+    #[test]
+    fn cooldown_key_aligns_with_platform_as_str() {
+        // TraeIntl 的 provider 是 trae-intl，但 Platform::TraeIntl.as_str() 是 trae-global：
+        // 冷却键必须统一到 as_str，否则国际站账号的冷却永远读不到。
+        assert_eq!(quota_key(Platform::TraeIntl, "u1"), "trae-global:u1");
+        assert_eq!(quota_key(Platform::Trae, "u1"), "trae:u1");
+        assert_eq!(quota_key(Platform::TraeEnterprise, "u1"), "trae-enterprise:u1");
+    }
+}
+
+#[cfg(test)]
+mod quota_stream_tests {
+    use super::{quota_cooldown_active, quota_key, wrap_quota_to_retry};
+    use crate::protocol::Platform;
+    use crate::upstream::{self, EventStream, StreamEvent};
+
+    fn sse(events: Vec<StreamEvent>) -> EventStream {
+        Box::pin(futures_util::stream::iter(events.into_iter().map(Ok)))
+    }
+
+    #[tokio::test]
+    async fn trae_4011_marks_cooldown_and_becomes_retryable() {
+        use futures_util::StreamExt;
+        let uid = "test-4011-uid";
+        let key = quota_key(Platform::Trae, uid);
+        // 先清掉可能残留的冷却
+        crate::server::quota_cooldown_map().lock().unwrap().remove(&key);
+
+        let raw = sse(vec![StreamEvent::Error(
+            "该账号被 Trae 辅助接口限流（4011） [error:4011]".into(),
+            "4011".into(),
+        )]);
+        let wrapped = wrap_quota_to_retry(raw, Platform::Trae, uid);
+        let mut wrapped = wrapped;
+        let first = wrapped.next().await.expect("应有一个事件");
+        let err = first.expect_err("4011 必须转成可重试的 Err，客户端才不会看到裸错误");
+        assert!(err.starts_with(upstream::STREAM_QUOTA_PREFIX), "错误前缀不对: {err}");
+        assert!(quota_cooldown_active(&key), "4011 必须给账号打冷却，才能排到队尾换号");
+    }
+
+    #[tokio::test]
+    async fn quota_error_triggers_account_rotation() {
+        use futures_util::StreamExt;
+        // 首次：4011 限流（尚未产出内容）；重试：换号后正常输出
+        let first = wrap_quota_to_retry(
+            sse(vec![StreamEvent::Error("限流（4011）".into(), "4011".into())]),
+            Platform::Trae,
+            "rot-a",
+        );
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let attempts2 = attempts.clone();
+        let out = upstream::retry_stream_with(first, move || {
+            attempts2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(sse(vec![
+                    StreamEvent::Text("hello".into()),
+                    StreamEvent::Done { finish: "stop".into() },
+                ]) as EventStream)
+            })
+        });
+        let evs: Vec<_> = out.collect().await;
+        let texts: Vec<String> = evs
+            .into_iter()
+            .filter_map(|e| match e {
+                Ok(StreamEvent::Text(t)) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["hello".to_string()], "4011 后必须自动换号重发并拿到内容");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
