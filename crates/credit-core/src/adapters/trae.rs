@@ -89,19 +89,21 @@ fn checkin_error(v: &Value) -> Option<PlatformError> {
     Some(match n { 9074 => PlatformError::Restricted("9074".into()), 1001 | 1002 => PlatformError::Auth, _ => PlatformError::Business { code: json!(n), message: msg } })
 }
 
-/// 仅 HTTP 2xx（网络层已检查）+ 数值 code=0 + data 对象才是成功。优先上报顶层错误，不丢鉴权或风控原因。
+/// 原生 _requestCheckinCredits 的 status 响应是扁平 JSON（enable/checked_in），
+/// 也可能带 data 对象；只有业务错误或无签到字段时才报协议错误。
 fn checkin_data(v: Value) -> Result<Value, PlatformError> {
     if let Some(e) = checkin_error(&v) { return Err(e); }
-    if v.get("data").is_none() && (v.get("checked_in").is_some() || v.get("did_checked_in").is_some()) {
+    if v.get("data").is_none()
+        && (v.get("checked_in").is_some() || v.get("did_checked_in").is_some() || v.get("enable").is_some()) {
         // The shipped macOS 3.4.38 endpoint returns the check-in fields directly, not in data.
         return Ok(v);
     }
     match v {
         Value::Object(mut m) => match m.remove("data") {
             Some(d @ Value::Object(_)) => Ok(d),
-            _ => Err(PlatformError::Format("Trae checkin response missing data object".into())),
+            _ => Err(PlatformError::Format("Trae checkin response missing enable/checked_in or data object".into())),
         },
-        _ => Err(PlatformError::Format("Trae checkin response missing data object".into())),
+        _ => Err(PlatformError::Format("Trae checkin response missing enable/checked_in or data object".into())),
     }
 }
 
@@ -122,8 +124,11 @@ fn claim_response(v: Value) -> Result<Receipt, PlatformError> {
     if flag == Some(9095) {
         return Ok(Receipt { status: "already".into(), amount: None, message: Some("Trae 设备今日已签到 (9095)".into()) });
     }
-    let d = checkin_data(v)?;
-    Ok(Receipt { status: "success".into(), amount: receipt_credits(&d), message: None })
+    if let Some(e) = checkin_error(&v) { return Err(e); }
+    // 原生 GSe/Hz 判定：HTTP 200 + code 缺失或 code=0 即为领取成功，不要求 data 对象。
+    // 旧实现要求 data/checked_in，导致客户端返回 {"code":0,"message":"success"} 时误记 FORMAT 失败。
+    let amount = v.get("data").and_then(|d| receipt_credits(d)).or_else(|| receipt_credits(&v));
+    Ok(Receipt { status: "success".into(), amount, message: None })
 }
 
 async fn request(c: &Cred, path: &str, method: Method, body: Option<Value>) -> Result<Value, PlatformError> {
@@ -150,8 +155,23 @@ impl Adapter for TraeAdapter {
 
     /// 查签到状态：与原生命令一致，仅 bool 才是签到标记；不把未知响应当作可领取。
     async fn state(&self, c: &Cred) -> Result<CheckinState, PlatformError> {
-        let d = checkin_data(request(c, "/trae/api/v2/ug/checkin_credits/status", Method::POST, Some(json!({ "req_source": self.req_source }))).await?)?;
-        parse_checkin_state(&d)
+        // 原生 status 请求会重试短暂协议帧；这里只重试 state（绝不重放 claim），
+        // 避免一次网关抖动把账号记成 failed。
+        let mut last = None;
+        for attempt in 0..2 {
+            let res = request(c, "/trae/api/v2/ug/checkin_credits/status", Method::POST, Some(json!({ "req_source": self.req_source }))).await
+                .and_then(checkin_data)
+                .and_then(|d| parse_checkin_state(&d));
+            match res {
+                Ok(s) => return Ok(s),
+                Err(e @ PlatformError::Format(_)) => {
+                    last = Some(e);
+                    if attempt == 0 { tokio::time::sleep(std::time::Duration::from_millis(400)).await; }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| PlatformError::Format("Trae checkin status unavailable".into())))
     }
 
     /// 领取签到积分；业务码 9074=设备受限(Restricted)、9095=设备今日已签
@@ -350,7 +370,10 @@ mod checkin_contract_tests {
     #[test] fn claim_already_and_device_headers() {
         assert!(matches!(claim_response(json!({"code":9095})),Ok(r) if r.status=="already"));
         assert!(matches!(claim_response(json!({"code":9074})),Err(PlatformError::Restricted(ref s)) if s=="9074"));
-        assert!(matches!(claim_response(json!({"code":0})),Err(PlatformError::Format(_))));
+        // 原生客户端认为 HTTP 200 + code=0（即使没有 data）也是领取成功。
+        assert!(matches!(claim_response(json!({"code":0})),Ok(r) if r.status=="success" && r.amount.is_none()));
+        assert!(matches!(claim_response(json!({"code":0,"message":"success"})),Ok(r) if r.status=="success"));
+        assert!(matches!(claim_response(json!({"code":1002})),Err(PlatformError::Auth)));
         let wrapped=json!({"Result":{"code":0,"data":{"credits":50}}}).get("Result").cloned().unwrap();
         assert!(claim_response(wrapped).unwrap().amount==Some(50.0));
         let hs=trae_device_headers(&json!({"osName":"mac","osVersion":"macOS 25.6.0","appVersion":"3.4.38","deviceBrand":"Mac17,6"}));

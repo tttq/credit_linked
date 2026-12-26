@@ -382,9 +382,12 @@ async fn fetch_models_for(st: &Arc<GatewayState>, platform: Platform, raw: &str)
     if cred.is_none() {
         cred = fallback.first().cloned();
     }
-    // 豆包模型目录是静态别名（网页端不开放具体底层模型名），不依赖 Cookie 是否已缓存。
+    // 豆包模型目录：优先读官方 brief_list（23 个真实预设），失败保留静态清单。
     if platform == Platform::Doubao {
-        return Some(upstream::doubao_models());
+        return Some(match all.first() {
+            Some(c) => upstream::doubao_fetch_models(c).await.unwrap_or_else(|_| upstream::doubao_models()),
+            None => upstream::doubao_models(),
+        });
     }
     // ZCode 的模型目录是静态清单（不依赖凭据）：没有账号/只剩 API Key 时也要能列出模型，
     // 否则客户端在「仅配 API Key」的情况下会看不到任何 ZCode 模型。
@@ -721,9 +724,13 @@ async fn platform_catalog(
     platform: Platform,
     raw: &str,
 ) -> Option<std::collections::HashMap<String, upstream::ModelInfo>> {
+    // 不同账号的模型权益不同：缓存键带上当前选中的账号，避免切号后复用旧目录。
+    let owner = st.router.accounts_for(platform).first()
+        .map(|c| format!("{}:{}", c.provider, c.uid)).unwrap_or_default();
+    let key = format!("{raw}|{owner}");
     {
         let map = st.models_info.lock().unwrap();
-        if let Some((at, m)) = map.get(raw) {
+        if let Some((at, m)) = map.get(&key) {
             if at.elapsed() < MODEL_INFO_TTL {
                 return Some(m.clone());
             }
@@ -735,7 +742,7 @@ async fn platform_catalog(
         m.insert(info.id.clone(), info);
     }
     if let Ok(mut map) = st.models_info.lock() {
-        map.insert(raw.to_string(), (Instant::now(), m.clone()));
+        map.insert(key, (Instant::now(), m.clone()));
     }
     Some(m)
 }
@@ -1104,7 +1111,10 @@ async fn chat_completions(
                     };
                 }
                 Err((code, msg)) => {
-                    let is_channel_block = msg.contains("11128") || msg.contains("Illegal API invocation");
+                    let is_channel_block = msg.contains("11128") || msg.contains("Illegal API invocation")
+                        // Trae 4017 风控 / 4001 通道不匹配：不是账号故障，不标 failed、不换号重试
+                        || (matches!(platform, Platform::Trae | Platform::TraeEnterprise | Platform::TraeIntl)
+                            && (msg.contains("4017") || msg.contains("4001")));
                     // 智谱开放平台 API Key 通道的失败是「Key 本身」的问题，
                     // 与 ZCode 账号无关：既不标账号 failed、也不做换号/退避重试（重试必然同样失败）。
                     let api_key_failure = platform == Platform::Zcode
@@ -1196,9 +1206,14 @@ fn cred_can_failover(platform: Platform, c: &Cred) -> bool {
 /// 这类错误必须走「冷却 + 换号」，**绝不能标 failed**：账号没坏，换号或等限流窗口过去即可恢复。
 fn is_account_unavailable_code(platform: Platform, code: &str) -> bool {
     match platform {
-        // Trae：4011 = 该账号被按账号限流（辅助通道/主通道都可能给）。
-        // 4001（参数/模型配置不接受）不是账号级问题，不能冷却账号，故不在列。
-        Platform::Trae | Platform::TraeEnterprise | Platform::TraeIntl => code == "4011",
+        // Trae：对齐 dsh-trae-suite outcomeOfCode / ACCOUNT_FAILURES。
+        // 4011/3004=限流排队，4008=SOLO 额度耗尽，1005=需付费套餐，均冷却换号；
+        // 4001（通道不匹配）与 4017（风控）不在列，避免误伤账号。
+        Platform::Trae | Platform::TraeEnterprise | Platform::TraeIntl =>
+            matches!(code, "4011" | "3004" | "4008" | "1005"),
+        // WorkBuddy：对齐 dsh-connect-workbuddy 的 hard_credit / soft_rate / model_busy / model_queue。
+        Platform::WorkBuddy | Platform::WorkBuddyIntl =>
+            matches!(code, "14018" | "6004" | "6020" | "6021" | "6022" | "14003"),
         // Qoder：110 = todayUsageLimitExceeded
         Platform::Qoder => code == "110",
         // 豆包网页：710022002 访问频繁 / 710022004 需要安全验证。账号本身没坏，
@@ -1234,6 +1249,11 @@ fn looks_like_auth_error(platform: Platform, code: &str, msg: &str) -> bool {
             "1001" | "1002" | "1003" => return true,
             _ => {}
         }
+    }
+    // WorkBuddy 12153 / "Offline user session not found" = 会话已死（需刷新凭据）
+    if matches!(platform, Platform::WorkBuddy | Platform::WorkBuddyIntl)
+        && (code == "12153" || msg.contains("Offline user session not found")) {
+        return true;
     }
     code == "auth"
         || msg.contains("401")
@@ -1491,6 +1511,20 @@ async fn dispatch_once(
         Platform::WorkBuddy | Platform::WorkBuddyIntl => {
             let mut body = crate::protocol::wb_chat_body(messages, system, model, max_tokens, reasoning_effort, &cred.uid);
             crate::protocol::attach_openai_tools(&mut body, tools, tool_choice);
+            // 官方 WorkBuddy 上游要求 tool_choice 为字符串（auto/required/函数名），
+            // 对象形状会触发 400/11129 导致「无法连接」。
+            if let Some(obj) = body.get_mut("tool_choice").and_then(Value::as_object_mut) {
+                let mapped = obj.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| match obj.get("type").and_then(|t| t.as_str()) {
+                        Some("required") => Some("required".into()),
+                        Some("none") => Some("none".into()),
+                        _ => Some("auto".into()),
+                    });
+                if mapped.as_deref() == Some("none") {
+                    body.as_object_mut().map(|m| { m.remove("tool_choice"); m.remove("tools"); });
+                } else if let Some(s) = mapped { body["tool_choice"] = json!(s); }
+            }
             // 设备身份（token 单飞刷新，不跨 await 持 std 锁）
             let (dev_token, machine, session) = wb_device_identity(st, &cred.uid).await;
             let device = if dev_token.is_empty() && machine.is_empty() { None } else { Some((dev_token.as_str(), machine.as_str(), session.as_str())) };
@@ -1587,8 +1621,8 @@ async fn dispatch_once(
             upstream::minimax_chat_stream(cred, body).await.map_err(|e| ("upstream".to_string(), e))
         }
         Platform::Doubao => {
-            let body = crate::protocol::doubao_chat_body(messages, system, model);
-            upstream::doubao_chat_stream(cred, body).await.map_err(|e| ("upstream".to_string(), e))
+            upstream::doubao_main_chat_stream(cred, messages, system, model, reasoning_effort)
+                .await.map_err(|e| ("upstream".to_string(), e))
         }
         Platform::Qoder => {
             let mut body = crate::protocol::qoder_chat_body(messages, system, model);

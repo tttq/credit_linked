@@ -1264,7 +1264,175 @@ pub const CODEARTS_CHAT_BASE_FALLBACK: &str = "https://snap-access.cn-north-4.my
 /// kernel 头白名单 maas_type 用（benefit/education 渠道），默认对话不带
 pub const CODEARTS_CLIENT_VERSION: &str = "0.2.9";
 
-/// 豆包网页 `samantha/chat/completion` 请求体。
+/// 豆包桌面端真实模型预设（2026-12-26 从 /alice/slot/action_bar_v3/brief_list 实测）。
+/// 每项：(网关模型 id, 官方 model_item_key, agent_mode, mode_id, 默认档位, 是否工作模式)。
+pub const DOUBAO_MODEL_CATALOG: &[(&str, &str, &str, i64, &str, i64, bool)] = &[
+    ("doubao-auto", "自动", "9", 1, "3", 8, true),
+    ("doubao-2.2-turbo", "豆包 2.2 Turbo", "seed-2-2-preview", 1, "3", 5, true),
+    ("doubao-deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "person-deepseek-v4-1-flash-261017", 1, "3", 5, true),
+    ("doubao-2.1-lite", "豆包 2.1 Lite", "seed-lite-7b", 1, "3", 8, true),
+    ("doubao-fast", "快速", "0", 2, "1", 3, false),
+    ("doubao-expert", "专家", "3", 2, "1", 4, false),
+    ("doubao-2.1-pro", "豆包 2.1 Pro", "5", 1, "3", 5, true),
+    ("doubao-kimi-k3.2-flash", "Kimi K3.2 Flash", "person-kimi-k3-2-flash", 1, "3", 5, true),
+    ("doubao-kimi-k3.1-pro-fast", "Kimi K3.1 Pro 高速", "person-kimi-k3-1-pro-highspeed-261111", 1, "3", 5, true),
+    ("doubao-kimi-k3.1-pro", "Kimi K3.1 Pro", "person-kimi-k3-1-pro-261111", 1, "3", 5, true),
+    ("doubao-qwen-4-max", "Qwen 4 Max", "person-qwen4-max", 1, "3", 5, true),
+    ("doubao-glm-5.4", "GLM 5.4", "person-glm-5-4", 1, "3", 5, true),
+    ("doubao-deepseek-v4-pro", "DeepSeek V4 Pro", "person-deepseek-v4-pro-ga-260813", 1, "3", 5, true),
+    ("doubao-kimi-k3", "Kimi K3", "person-kimi-k3-261111", 1, "3", 5, true),
+    ("doubao-glm-5.3", "GLM 5.3", "person-glm-5-3-261111", 1, "3", 5, true),
+    ("doubao-glm-5.3-flash", "GLM 5.3 Flash", "person-glm-5-3-flash-261111", 1, "3", 5, true),
+    ("doubao-qwen-3.8-max", "Qwen 3.8 Max", "person-qwen3-8-max", 1, "3", 5, true),
+    ("doubao-qwen-3.8-flash", "Qwen 3.8 Flash", "person-qwen3-8-flash", 1, "3", 5, true),
+    ("doubao-minimax-m4", "MiniMax M4", "person-minimax-m4", 1, "3", 5, true),
+    ("doubao-minimax-m4-fast", "MiniMax M4 高速", "person-minimax-m4-highspeed", 1, "3", 5, true),
+    ("doubao-mimo-v2.6-pro", "MiMo V2.6 Pro", "person-mimo-v2-6-pro", 1, "3", 5, true),
+    ("doubao-mimo-v2.6-flash", "MiMo V2.6 Flash", "person-mimo-v2-6-flash", 1, "3", 5, true),
+    ("doubao-step-5", "Step 5", "person-step-5", 1, "3", 5, true),
+];
+
+pub struct DoubaoPreset {
+    pub id: &'static str,
+    pub model_item_key: &'static str,
+    pub agent_mode: i64,
+    pub mode_id: &'static str,
+    pub default_effort: i64,
+    pub work: bool,
+}
+
+/// 模型别名 + 真实菜单项匹配（与 dsh-connect-doubao-plus 的路由别名一致）。
+pub fn doubao_preset(model: &str) -> DoubaoPreset {
+    let norm = model.trim().trim_start_matches("doubao/").to_ascii_lowercase();
+    let alias = match norm.as_str() {
+        "doubao" | "auto" | "doubao-2.2-turbo" => "doubao-auto",
+        "doubao-deep-think" | "doubao-expert" => "doubao-expert",
+        "doubao-fast" | "fast" | "doubao-chat" => "doubao-fast",
+        "gpt-4o" | "deepseek-v4.1-flash" => "doubao-deepseek-v4.1-flash",
+        "gpt-4o-mini" => "doubao-2.2-turbo",
+        "claude-sonnet-4" => "doubao-glm-5.4",
+        _ => "",
+    };
+    let found = DOUBAO_MODEL_CATALOG.iter().find(|(id, _, key, _, _, _, _)| {
+        *id == norm || *key == norm || (!alias.is_empty() && *id == alias)
+    }).unwrap_or(&DOUBAO_MODEL_CATALOG[0]);
+    DoubaoPreset { id: found.0, model_item_key: found.2, agent_mode: found.3, mode_id: found.4, default_effort: found.5, work: found.6 }
+}
+
+/// OpenAI reasoning_effort → 官方档位（3..8），超出时取模型默认档。
+fn doubao_effort(effort: Option<&str>, default: i64) -> i64 {
+    match effort.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("low" | "light" | "低") => 3,
+        Some("medium" | "mid" | "中") => 4,
+        Some("high" | "高") => 5,
+        Some("xhigh" | "extra_high" | "极高") => 6,
+        Some("max" | "最高") => 7,
+        Some("auto" | "自动") => 8,
+        Some(s) if s.parse::<i64>().is_ok() => s.parse::<i64>().unwrap_or(default).clamp(3, 8),
+        _ => default,
+    }
+}
+
+/// 豆包主端点 `POST /chat/completion` 请求体。
+/// 对齐 dsh-connect-doubao-plus buildChatBody：model_item_key / reasoning_effort
+/// 必须同时出现在 option.model_config / conversation_init_ext / aggregate_params，
+/// ext.general_task_param 必须是 JSON 字符串，否则上游返回 710020202。
+pub fn doubao_main_chat_body(messages: &[Value], system: &str, model: &str, reasoning_effort: Option<&str>) -> Value {
+    let preset = doubao_preset(model);
+    let level = doubao_effort(reasoning_effort, preset.default_effort);
+    let work = preset.work;
+    let agent_mode = preset.agent_mode;
+    let mode_id = preset.mode_id;
+    let ndt = if work { 10001 } else if reasoning_effort.is_some() && reasoning_effort != Some("off") { 3 } else { 0 };
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    let now_sec = now_ms / 1000;
+    let prompt = doubao_flatten_prompt(messages, system);
+    let task = if work {
+        json!({
+            "thread_local_message_id": [uuid::Uuid::new_v4().to_string()],
+            "client_option": {"shared_folder_path": [], "enable_sandbox": true, "os": "darwin",
+              "client_env_id": uuid::Uuid::new_v4().to_string(), "sandbox_id": format!("route-{}", uuid::Uuid::new_v4()),
+              "workspace": "", "agent_workspace": "", "sandbox_auth_type": 2},
+            "task_input_json": json!({"text": prompt, "files": [], "skills": []}).to_string(),
+            "runtime_type": 2,
+        })
+    } else {
+        json!({"server_do_compare": true})
+    };
+    let model_extra = if work { json!({"input_token_limit": "256k"}) } else { json!({}) };
+    let mut ext = serde_json::Map::new();
+    ext.insert("agent_mode".into(), json!(agent_mode.to_string()));
+    ext.insert("use_deep_think".into(), json!(ndt.to_string()));
+    ext.insert("sub_conv_firstmet_type".into(), json!("1"));
+    ext.insert("general_task_param".into(), json!(task.to_string()));
+    ext.insert("collection_id".into(), json!(""));
+    ext.insert("is_finish".into(), json!("1"));
+    ext.insert("conversation_init_option".into(), json!(r#"{"need_ack_conversation":true}"#));
+    ext.insert("commerce_credit_config_enable".into(), json!("0"));
+    json!({
+        "messages": [{
+            "local_message_id": uuid::Uuid::new_v4().to_string(), "message_status": 0,
+            "content_block": [{
+                "block_type": 10000, "block_id": uuid::Uuid::new_v4().to_string(), "parent_id": "", "meta_info": [], "append_fields": [],
+                "content": {"text_block": {"text": prompt, "icon_url": "", "icon_url_dark": "", "summary": ""}, "pc_event_block": ""}
+            }]
+        }],
+        "option": {
+            "send_message_scene": "", "create_time_ms": now_ms, "collect_id": "", "is_audio": false, "answer_with_suggest": false,
+            "agent_mode": agent_mode, "tts_switch": false, "need_deep_think": ndt, "click_clear_context": false, "from_suggest": false,
+            "is_regen": false, "is_replace": false, "is_from_click_option": false, "is_from_click_softlink": false, "disable_sse_cache": false,
+            "select_text_action": "", "is_select_text": false, "resend_for_regen": false, "scene_type": 0,
+            "unique_key": uuid::Uuid::new_v4().to_string(), "start_seq": 0, "need_create_conversation": true,
+            "conversation_init_option": {"need_ack_conversation": true},
+            "conversation_init_ext": {"model_item_key": preset.model_item_key, "reasoning_effort": level.to_string(), "mode_id": mode_id},
+            "regen_query_id": [], "edit_query_id": [], "regen_instruction": "", "no_replace_for_regen": false,
+            "message_from": 0, "shared_app_name": "", "shared_app_id": "",
+            "sse_recv_event_options": {"support_chunk_delta": true}, "support_lazy_fetch_stream": true,
+            "is_ai_playground": false, "is_old_user": true, "general_task_param": task,
+            "recovery_option": {"is_recovery": false, "req_create_time_sec": now_sec, "append_sse_event_scene": 0},
+            "message_storage_type": 0, "related_deleted_message_ids": {}, "connector_info_list": [],
+            "model_config": {"model_item_key": preset.model_item_key, "model_extra_params": model_extra, "reasoning_effort": level},
+            "aggregate_params": {"mention_skill_list": "[]", "mention_plugin_list": "[]", "mention_ext": "[{}]",
+              "conversation_mode": if work { "2" } else { "" }, "mode_id": mode_id, "model_item_key": preset.model_item_key,
+              "agent_mode": agent_mode.to_string(), "reasoning_effort": level.to_string(), "provider_id": ""}
+        },
+        "client_meta": {
+            "local_conversation_id": format!("local_{}", uuid::Uuid::new_v4()), "conversation_id": "",
+            "bot_id": "7338286299411103781", "last_section_id": "", "last_message_index": null,
+            "local_permissions": [{"permission_name": "ACCESS_COARSE_LOCATION", "status": 1},
+              {"permission_name": "ACCESS_FINE_LOCATION", "status": 1}, {"permission_name": "ACCESS_BACKGROUND_LOCATION", "status": 1}]
+        },
+        "user_context": [],
+        "ext": Value::Object(ext),
+    })
+}
+
+/// 把 OpenAI messages 展平成单条豆包提示词（与插件 flatten_messages 一致）。
+pub fn doubao_flatten_prompt(messages: &[Value], system: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if !system.trim().is_empty() { lines.push(format!("[system]\n{}", system.trim())); }
+    for m in messages {
+        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+        let text = content_text(m.get("content"));
+        if text.trim().is_empty() { continue; }
+        let label = match role {
+            "system" | "developer" => "[system]",
+            "assistant" => "[assistant]",
+            "tool" | "function" => "[tool result]",
+            _ => "[user]",
+        };
+        let label = if role == "tool" || role == "function" {
+            format!("[tool result: {}]", m.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("tool"))
+        } else { label.to_string() };
+        lines.push(format!("{label}\n{}", text.trim()));
+    }
+    if !system.trim().is_empty() && lines.len() == 1 {
+        return lines[0].trim_start_matches("[system]\n").to_string();
+    }
+    lines.join("\n\n")
+}
+
+/// 豆包网页 `samantha/chat/completion` 请求体（旧端点兜底）。
 ///
 /// 网页接口是**单条消息**协议，没有 OpenAI 的 messages 数组；多轮由网关把历史
 /// 展平成对话记录，最后一条用户消息仍是当前问题。这样不依赖网页会话 ID，

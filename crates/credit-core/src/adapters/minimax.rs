@@ -377,16 +377,29 @@ fn valid_panel(d: &Value) -> Result<i64, PlatformError> {
     let bad = || PlatformError::Format("MiniMax: invalid sign-in panel".into());
     let scene=number(d, "scene").ok_or_else(bad)?; if scene.fract() != 0.0 || !(0.0..=4.0).contains(&scene) { return Err(bad()); }
     let days = d.get("days").and_then(Value::as_array).filter(|a| a.len() == 7).ok_or_else(bad)?;
-    let mut nums = 0u8; let mut today = 0;
+    let mut nums = 0u8; let mut today = 0; let mut claimable = 0;
     for item in days {
         let n = number(item, "day_no").filter(|n| n.fract() == 0.0 && (1.0..=7.0).contains(n)).ok_or_else(bad)? as i64;
         nums |= 1 << (n - 1);
         for key in ["points", "bonus_points"] { if item.get(key).is_some() { if number(item,key).filter(|x| *x >= 0.0).is_none() { return Err(bad()); } } }
         let state=number(item, "status").ok_or_else(bad)?; if state.fract() != 0.0 || !(1.0..=4.0).contains(&state) { return Err(bad()); }
         if item.get("is_today").and_then(Value::as_bool).ok_or_else(bad)? { today += 1; }
+        if state == 2.0 { claimable += 1; }
     }
-    if nums != 127 || today != 1 { return Err(bad()); }
+    if nums != 127 || today != 1 || claimable > 1 { return Err(bad()); }
     days.iter().find(|d| d.get("is_today").and_then(Value::as_bool) == Some(true)).and_then(|v| number(v, "status")).map(|v| v as i64).ok_or_else(bad)
+}
+
+/// 官方 isSigninPanelClaimable 只依据 days 中是否存在 status=2，scene 只做面板合法性校验。
+fn state_from_panel(panel: &Value) -> Result<CheckinState, PlatformError> {
+    let st = valid_panel(panel)?;
+    Ok(CheckinState {
+        checked: st == 3,
+        claimable: st == 2,
+        requires_manual: Some(false),
+        reward_amount: today_points(panel),
+        raw: panel.clone(),
+    })
 }
 
 /// MiniMax Code 适配器（agent.minimax.cn 业务 API）
@@ -412,20 +425,7 @@ impl Adapter for MiniMaxAdapter {
         let v = desktop_request(c, "/minimax-cloud/api/v1/signin/status", "", now_ms()).await;
         let v = v?;
         let panel = data_object(&v)?;
-        let st = valid_panel(panel)?;
-        // scene: 0 Unknown / 1 First / 2 Active / 3 Completed / 4 Broken。
-        // Broken 面板仍可能残留一条 status=2 的“今日”，但这只是服务端占位，
-        // claim 会被接受却不落地（下次状态仍然是 2），表现为无限重复签到。
-        // 只有 Active/First 才允许真正领取。
-        let scene = number(panel, "scene").unwrap_or(-1.0) as i64;
-        let open = matches!(scene, 1 | 2);
-        Ok(CheckinState {
-            checked: st == 3,
-            claimable: st == 2 && open,
-            requires_manual: Some(false),
-            reward_amount: today_points(panel),
-            raw: panel.clone(),
-        })
+        state_from_panel(panel)
     }
 
     /// 领取签到：claim_result 1=成功 2=今日已领，其余按 pending 处理
@@ -450,7 +450,14 @@ impl Adapter for MiniMaxAdapter {
         // The Code main process takes the native process lease instead of a possibly
         // stale file token. Do not fall back to another account on mismatch.
         let bearer = crate::adapters::minimax_local::local_bearer_for(c).unwrap_or_else(|| c.token.clone());
-        let v = desktop_request_with_token(c, &bearer, "/minimax-cloud/api/v1/signin/claim", "{}", now_ms()).await?;
+        // HTTP 401 是服务端在受理领取前拒绝该 bearer，未产生领取副作用；
+        // 若本机轮换的 token 与库内凭据不同，用库内凭据再试一次，避免误报“领取结果未确认”。
+        let v = match desktop_request_with_token(c, &bearer, "/minimax-cloud/api/v1/signin/claim", "{}", now_ms()).await {
+            Err(PlatformError::Auth) if bearer != c.token => {
+                desktop_request_with_token(c, &c.token, "/minimax-cloud/api/v1/signin/claim", "{}", now_ms()).await?
+            }
+            other => other?,
+        };
         let d = data_object(&v)?;
         let bad = || PlatformError::Format("MiniMax: invalid claim response".into());
         let id_ok = d.get("claim_id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
@@ -533,6 +540,25 @@ mod tests {
         let malformed_error=json!({"base_resp":{"status_code":1406010011},"data":"{}"});
         let error_envelope=data_object(&malformed_error);
         assert!(matches!(error_envelope,Err(PlatformError::Business{..})));
+    }
+
+    #[test]
+    fn scene_broken_panel_with_claimable_today_is_claimable() {
+        let today=json!({"day_no":"1","is_today":true,"status":"2","points":"400"});
+        let mut days:Vec<Value>=(2..=7).map(|n|json!({"day_no":n.to_string(),"is_today":false,"status":1,"points":"400","bonus_points":"0"})).collect();
+        days.insert(0,today);
+        let panel=json!({"days":days,"scene":"4"});
+        let st=state_from_panel(&panel).unwrap();
+        assert!(st.claimable, "官方只看 status=2，scene=4 不能挡住领取");
+        assert!(!st.checked);
+        assert_eq!(st.reward_amount, Some(400.0));
+        let mut claimed=panel.clone();
+        claimed["days"][0]["status"]=json!("3");
+        let st=state_from_panel(&claimed).unwrap();
+        assert!(st.checked && !st.claimable);
+        let mut disabled=panel.clone();
+        disabled["days"][0]["status"]=json!("4");
+        assert!(!state_from_panel(&disabled).unwrap().claimable);
     }
 
     #[test]

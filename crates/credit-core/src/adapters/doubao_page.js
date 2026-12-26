@@ -12,10 +12,10 @@ const loginPrompt = /扫码登录|请先登录|登录后参与|请登录.*豆包
 if (loginPrompt && !card) {
   return {state: "需要登录", loggedIn: false, message: "请在专用浏览器完成豆包登录；未提交领取"};
 }
-if (/仅支持在豆包电脑版|仅限电脑版|仅限.*客户端参与|请使用豆包电脑版/.test(body)) {
-  return {state: "需要桌面端", loggedIn: true, message: "官方页面提示：该活动仅支持豆包电脑版；网页端只能登录和查询额度"};
-}
 if (!card) {
+  if (/仅支持在豆包电脑版|仅限电脑版|仅限.*客户端参与|请使用豆包电脑版/.test(body)) {
+    return {state: "需要桌面端", loggedIn: true, message: "官方页面提示：该活动仅支持豆包电脑版；网页端只能登录和查询额度"};
+  }
   return {state: /每日签到/.test(body) ? "加载中" : "未知", loggedIn: true, message: "未找到“每日签到”卡片；未提交领取"};
 }
 // 已领取时组件把奖励文案收进勾选块，[class*=reward] 子节点可能读不到；直接读整张卡。

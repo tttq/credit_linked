@@ -497,10 +497,19 @@ async fn drive_connected(ws_url: &str, action: &str, deadline: Instant, close_br
         apply_desktop_ua(&mut ws, &mut ids, &sid).await?;
         cdp(&mut ws, &mut ids, Some(&sid), "Page.navigate", json!({"url":ACTIVITY_PAGE})).await?;
         let mut result = json!({"state":"加载中","message":"豆包活动页加载中；未提交领取"});
+        let mut desktop_retry = 0u8;
         while Instant::now() < deadline {
             if let Ok(Some(v)) = page(&mut ws, &mut ids, &sid).await {
                 result = v;
                 let state = result.get("state").and_then(Value::as_str).unwrap_or("");
+                if state == "需要桌面端" && desktop_retry < 1 {
+                    // 首帧仍可能按普通浏览器渲染；刷新 UA 后再导航一次活动页。
+                    desktop_retry += 1;
+                    apply_desktop_ua(&mut ws, &mut ids, &sid).await?;
+                    cdp(&mut ws, &mut ids, Some(&sid), "Page.navigate", json!({"url":ACTIVITY_PAGE})).await?;
+                    sleep(Duration::from_millis(1600)).await;
+                    continue;
+                }
                 if matches!(state, "可签到" | "今日已领" | "需要登录" | "需要桌面端" | "需要验证") { break; }
             }
             sleep(Duration::from_millis(600)).await;
@@ -544,8 +553,12 @@ async fn drive_connected(ws_url: &str, action: &str, deadline: Instant, close_br
                     if !clicked && state == "可签到" {
                         if last_ready.elapsed() < Duration::from_secs(2) { tick+=1; sleep(Duration::from_millis(600)).await; continue; }
                         let label = v.get("cta").and_then(Value::as_str).unwrap_or("");
-                        if !matches!(label, "立即签到" | "立即领取" | "签到领额度" | "今日签到" | "签到") { break; }
                         let tag = v.get("ref").and_then(Value::as_str).unwrap_or("");
+                        // 整张签到卡作为点击区域时，标签是“每日签到”、ref=card；
+                        // 旧实现只接受按钮文案，导致页面提示可领却拒绝点击。
+                        let cta_ok = matches!(label, "立即签到" | "立即领取" | "签到领额度" | "今日签到" | "签到")
+                            || (label == "每日签到" && tag == "card");
+                        if !cta_ok { break; }
                         if tag.is_empty() || v.get("ready").and_then(Value::as_bool) != Some(true) { break; }
                         clicked = true;
                         let ok = click_checked(&mut ws, &mut ids, &sid, label).await.unwrap_or(false);
@@ -640,7 +653,7 @@ async fn click_checked(ws: &mut Socket, ids: &mut u32, sid: &str, label: &str) -
             return true;
         }
         // 兜底：官方把整张卡片做成可点击区域时，点卡片本身（不是页面任意位置）。
-        if (goal === "每日签到" && buttons.length === 0) {
+        if (goal === "每日签到") {
             card.click();
             window.__credit_doubao_claim_clicked = true;
             return true;

@@ -381,6 +381,8 @@ enum SseKind {
     TraeAgent,
     /// 豆包网页 samantha/chat/completion（event_type 2001/2003/2008/10040）
     DoubaoSamantha,
+    /// 豆包桌面端主端点 chat/completion（event: SSE_ACK / STREAM_CHUNK / CHUNK_DELTA / SSE_REPLY_END）
+    DoubaoMain,
 }
 
 /// agent-v3 的 tool_call 聚合：参数按分片拼接，turn_completion 时统一产出
@@ -419,6 +421,8 @@ struct Pump {
     doubao_text: String,
     doubao_think: String,
     doubao_done: bool,
+    /// 豆包主端点：10040 思考容器的 block_id，用于把子块判成 reasoning
+    doubao_thinking_ids: std::collections::HashSet<String>,
 }
 
 impl Pump {
@@ -440,6 +444,7 @@ impl Pump {
             doubao_text: String::new(),
             doubao_think: String::new(),
             doubao_done: false,
+            doubao_thinking_ids: Default::default(),
         }
     }
     fn feed(&mut self, chunk: &[u8]) {
@@ -481,6 +486,14 @@ impl Pump {
                 }
                 SseKind::DoubaoSamantha => {
                     let evs = self.decode_doubao(&name, &data);
+                    let mut it = evs.into_iter();
+                    if let Some(first) = it.next() {
+                        self.queue.extend(it);
+                        return Some(first);
+                    }
+                }
+                SseKind::DoubaoMain => {
+                    let evs = self.decode_doubao_main(&name, &data);
                     let mut it = evs.into_iter();
                     if let Some(first) = it.next() {
                         self.queue.extend(it);
@@ -600,6 +613,89 @@ impl Pump {
         out
     }
 
+    /// 豆包主端点 chat/completion 的 SSE 事件 → 统一事件。
+    /// 帧形如 `id: / event: / data:`；STREAM_CHUNK 的 patch_op 常发全量快照，
+    /// 用累计正文长度换算增量，避免重复输出。
+    fn decode_doubao_main(&mut self, event: &str, data: &str) -> Vec<StreamEvent> {
+        if self.doubao_done { return Vec::new(); }
+        if data == "[DONE]" {
+            self.doubao_done = true;
+            return vec![StreamEvent::Done { finish: "stop".into() }];
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else { return Vec::new(); };
+        let mut out = Vec::new();
+        let mut push = |acc: &mut String, piece: &str, reasoning: bool| {
+            if piece.is_empty() { return; }
+            let fresh = if !piece.starts_with(acc.as_str()) {
+                acc.push_str(piece);
+                piece.to_string()
+            } else {
+                let suffix = piece[acc.len()..].to_string();
+                *acc = piece.to_string();
+                suffix
+            };
+            if !fresh.is_empty() {
+                out.push(if reasoning { StreamEvent::Reasoning(fresh) } else { StreamEvent::Text(fresh) });
+            }
+        };
+        match event {
+            "STREAM_ERROR" => {
+                let code = v.get("error_code").map(|c| match c {
+                    Value::Number(n) => n.to_string(),
+                    Value::String(s) => s.clone(),
+                    _ => String::new(),
+                }).unwrap_or_default();
+                let raw = v.get("error_msg").and_then(|m| m.as_str()).unwrap_or("豆包拒绝了本次请求");
+                let msg = match code.as_str() {
+                    "710012001" => "豆包网页登录已过期，请重新登录豆包账号".into(),
+                    "710022002" => "豆包当前访问频繁（710022002），请稍后再试".into(),
+                    "710022004" => "豆包要求安全验证（710022004），请在专用窗口完成验证".into(),
+                    _ => format!("豆包: {raw}"),
+                };
+                self.doubao_done = true;
+                return vec![StreamEvent::Error(msg, code)];
+            }
+            "SSE_REPLY_END" => {
+                self.doubao_done = true;
+                let finish = if v.get("end_type").and_then(|e| e.as_i64()) == Some(2) { "length" } else { "stop" };
+                return vec![StreamEvent::Done { finish: finish.into() }];
+            }
+            "CHUNK_DELTA" => {
+                if let Some(text) = v.get("text").and_then(|t| t.as_str()) {
+                    push(&mut self.doubao_text, text, false);
+                }
+            }
+            "STREAM_MSG_NOTIFY" | "STREAM_CHUNK" => {
+                let mut blocks: Vec<Value> = Vec::new();
+                if let Some(b) = v.pointer("/content/content_block").and_then(Value::as_array) { blocks.extend(b.iter().cloned()); }
+                if let Some(ops) = v.get("patch_op").and_then(Value::as_array) {
+                    for op in ops {
+                        if let Some(b) = op.pointer("/patch_value/content_block").and_then(Value::as_array) {
+                            blocks.extend(b.iter().cloned());
+                        }
+                    }
+                }
+                for b in blocks {
+                    let btype = b.get("block_type").and_then(Value::as_i64).unwrap_or(0);
+                    let bid = b.get("block_id").and_then(Value::as_str).unwrap_or("");
+                    if btype == 10040 {
+                        if !bid.is_empty() { self.doubao_thinking_ids.insert(bid.to_string()); }
+                        continue;
+                    }
+                    if btype != 10000 { continue; }
+                    let parent = b.get("parent_id").and_then(Value::as_str).unwrap_or("");
+                    let reasoning = !parent.is_empty() && self.doubao_thinking_ids.contains(parent);
+                    let text = b.pointer("/content/text_block/text").and_then(Value::as_str).unwrap_or("");
+                    let summary = b.pointer("/content/text_block/summary").and_then(Value::as_str).unwrap_or("");
+                    let piece = if reasoning { text } else { if summary.is_empty() { text } else { "" } };
+                    if reasoning { push(&mut self.doubao_think, piece, true); }
+                    else { push(&mut self.doubao_text, piece, false); }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
     /// agent-v3 事件 → 统一事件。tool_call 先聚合，turn_completion 时一次性产出，
     /// 与客户端一致（模型把工具参数按 key 分片发，拼完才是合法 JSON）。
     fn decode_agent(&mut self, event: &str, data: &str) -> Vec<StreamEvent> {
@@ -777,6 +873,7 @@ impl Pump {
             SseKind::Trae => decode_trae_event(&name, &data),
             SseKind::TraeAgent => self.decode_agent(&name, &data),
             SseKind::DoubaoSamantha => self.decode_doubao(&name, &data),
+            SseKind::DoubaoMain => self.decode_doubao_main(&name, &data),
         };
         let mut it = evs.into_iter();
         let first = it.next();
@@ -1145,6 +1242,11 @@ pub fn parse_doubao_sse(stream: impl Stream<Item = Result<bytes::Bytes, String>>
     pump_stream(SseKind::DoubaoSamantha, Box::pin(stream))
 }
 
+/// 豆包桌面端主端点 SSE → 统一事件流。
+pub fn parse_doubao_main_sse(stream: impl Stream<Item = Result<bytes::Bytes, String>> + Send + 'static) -> EventStream {
+    pump_stream(SseKind::DoubaoMain, Box::pin(stream))
+}
+
 /// Trae CN 主通道（agent-v3 任务）SSE → 统一事件流。
 /// `declared` 是本次请求声明的工具名，用于把 `client_<name>` 还原成 `<name>`。
 pub fn parse_trae_agent_sse(
@@ -1273,7 +1375,12 @@ fn unwrap_agent_call(
 }
 // ============================ 豆包（网页 samantha） ============================
 
-const DOUBAO_CHAT_URL: &str = "https://www.doubao.com/samantha/chat/completion";
+/// 豆包桌面端主端点（对齐 dsh-connect-doubao-plus WIRE.md，2026-12-26 实测 200 SSE）。
+const DOUBAO_MAIN_CHAT_URL: &str = "https://www.doubao.com/chat/completion";
+/// 旧端点：仅在主通道 404 / 协议错误 / 参数拒绝时兜底。
+const DOUBAO_LEGACY_CHAT_URL: &str = "https://www.doubao.com/samantha/chat/completion";
+const DOUBAO_BRIEF_LIST_URL: &str = "https://www.doubao.com/alice/slot/action_bar_v3/brief_list";
+const DOUBAO_DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.41.12";
 const DOUBAO_CHAT_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 
 /// 豆包网页会话缓存：Cookie 会随网页轮换，但 5 分钟内足够复用；
@@ -1346,25 +1453,151 @@ fn doubao_error_text(status: reqwest::StatusCode, body: &str) -> String {
     }
 }
 
-/// 豆包模型目录：网页端只暴露一个默认对话入口，深度思考是同一入口的开关；
-/// 不伪造具体底层模型名，避免客户端以为可以指定网页未开放的模型。
-pub fn doubao_models() -> Vec<ModelInfo> {
-    vec![
-        ModelInfo {
-            id: "doubao".into(), name: "豆包".into(),
-            context_window: None, max_tokens: None, credit_multiplier: None, supports_images: Some(false),
-        },
-        ModelInfo {
-            id: "doubao-deep-think".into(), name: "豆包 · 深度思考".into(),
-            context_window: None, max_tokens: None, credit_multiplier: None, supports_images: Some(false),
-        },
-    ]
+/// 豆包桌面端固定顺序 query（32 项，web_tab_id 每请求换新；对齐 WIRE.md）。
+fn doubao_desktop_query(s: &credit_core::adapters::doubao_ui::DoubaoWebSession, tab: &str) -> String {
+    let web_id = if s.web_id.is_empty() { s.device_id.as_str() } else { s.web_id.as_str() };
+    let tea_uuid = if s.tea_uuid.is_empty() { web_id } else { s.tea_uuid.as_str() };
+    let fp = format!("verify_{}", s.device_id);
+    let pairs = [
+        ("version_code", "20800"), ("language", "zh"), ("device_platform", "web"), ("doubao_device_platform", "desktop"),
+        ("aid", "582478"), ("os", "windows"), ("real_aid", "582478"), ("pkg_type", "release_version"),
+        ("device_id", s.device_id.as_str()), ("pc_version", "2.41.12"), ("doubao_pc_version", "2.41.12"),
+        ("web_id", web_id), ("tea_uuid", tea_uuid), ("region", "CN"), ("sys_region", "CN"),
+        ("samantha_web", "1"), ("web_platform", "desktop"), ("use-olympus-account", "1"), ("runtime", "web"),
+        ("runtime_version", "3.50.4"), ("client_platform", "pc_client"), ("chromium_version", "147.0.7727.149"),
+        ("channel", "win"), ("fp", fp.as_str()), ("web_tab_id", tab), ("device_access_capabilities", "2"),
+        ("include_self", "true"), ("aggregate_by_pc_uuid", "true"),
+        ("device_classes", "1"), ("device_classes", "2"), ("device_classes", "3"),
+    ];
+    let mut base = reqwest::Url::parse("https://www.doubao.com/").expect("static url");
+    { let mut q = base.query_pairs_mut(); for (k, v) in pairs { q.append_pair(k, v); } }
+    base.query().unwrap_or("").to_string()
 }
 
-/// 豆包网页对话：同一账号的 Cookie 会话 → samantha SSE → OpenAI 事件流。
+/// 桌面端有序请求头（curl_cffi chrome146 顺序；不生成 a_bogus/msToken 签名）。
+fn doubao_desktop_headers(s: &credit_core::adapters::doubao_ui::DoubaoWebSession) -> Vec<(String, String)> {
+    let csrf = doubao_cookie_value(&s.cookie_header, "passport_csrf_token");
+    let mut hs = vec![
+        ("User-Agent".into(), DOUBAO_DESKTOP_UA.into()),
+        ("Referer".into(), "chrome://doubao-chat/".into()),
+        ("accept".into(), "*/*".into()),
+        ("accept-language".into(), "zh-CN,zh;q=0.9".into()),
+        ("sec-ch-ua".into(), "\"Chromium\";v=\"147\", \"Not.A/Brand\";v=\"8\"".into()),
+        ("sec-ch-ua-mobile".into(), "?0".into()),
+        ("sec-ch-ua-platform".into(), "\"Windows\"".into()),
+        ("sec-fetch-dest".into(), "empty".into()),
+        ("sec-fetch-mode".into(), "cors".into()),
+        ("sec-fetch-site".into(), "same-origin".into()),
+        ("agw-js-conv".into(), "str".into()),
+        ("x-flow-trace".into(), format!("{}-01", uuid::Uuid::new_v4().simple())),
+        ("last-event-id".into(), "undefined".into()),
+        ("cookie".into(), s.cookie_header.clone()),
+        ("content-type".into(), "application/json".into()),
+        ("accept-encoding".into(), "identity".into()),
+    ];
+    if !csrf.is_empty() { hs.push(("x-tt-passport-csrf-token".into(), csrf)); }
+    hs
+}
+
+/// 豆包模型清单：静态兜底 23 个官方预设（brief_list 实测）。
+pub fn doubao_models() -> Vec<ModelInfo> {
+    let mut out: Vec<ModelInfo> = crate::protocol::DOUBAO_MODEL_CATALOG.iter().map(|(id, name, _, _, _, _, _)| ModelInfo {
+        id: (*id).into(), name: (*name).into(),
+        context_window: Some(256_000), max_tokens: None, credit_multiplier: None, supports_images: Some(false),
+    }).collect();
+    // 兼容历史别名（旧客户端/旧配置仍选 doubao / doubao-deep-think）
+    out.push(ModelInfo { id: "doubao".into(), name: "豆包（自动）".into(), context_window: Some(256_000),
+        max_tokens: None, credit_multiplier: None, supports_images: Some(false) });
+    out.push(ModelInfo { id: "doubao-deep-think".into(), name: "豆包 · 深度思考".into(), context_window: Some(256_000),
+        max_tokens: None, credit_multiplier: None, supports_images: Some(false) });
+    out
+}
+
+/// 从官方 brief_list 动态刷新模型目录（30 分钟缓存，失败保留静态清单）。
+pub async fn doubao_fetch_models(cred: &Cred) -> Result<Vec<ModelInfo>, PlatformError> {
+    let session = doubao_session(cred).await.map_err(|e| PlatformError::Local(e))?;
+    let mut url = reqwest::Url::parse(DOUBAO_BRIEF_LIST_URL).map_err(|e| PlatformError::Local(e.to_string()))?;
+    url.set_query(Some(&doubao_desktop_query(&session, &uuid::Uuid::new_v4().to_string())));
+    let mut req = http_client().post(url);
+    for (k, v) in doubao_desktop_headers(&session) { req = req.header(k, v); }
+    let resp = req.json(&json!({"language_code":"zh","bot_id":"7338286299411103781"})).send().await
+        .map_err(|e| PlatformError::Network(e.to_string()))?;
+    if !resp.status().is_success() { return Ok(doubao_models()); }
+    let v: Value = resp.json().await.map_err(|e| PlatformError::Format(e.to_string()))?;
+    let mut out = Vec::new();
+    for e in v.pointer("/data/entry_list").and_then(Value::as_array).into_iter().flatten() {
+        let items = e.pointer("/active_switch_conf/menu_conf_v2/model_list/item_list")
+            .or_else(|| e.pointer("/active_switch_conf/menu_conf/model_list/item_list")).and_then(Value::as_array);
+        for m in items.into_iter().flatten() {
+            let name = m.get("name").and_then(Value::as_str).unwrap_or("");
+            let key = m.get("model_item_key").and_then(Value::as_str).unwrap_or("");
+            if name.is_empty() || key.is_empty() { continue; }
+            let id = crate::protocol::DOUBAO_MODEL_CATALOG.iter()
+                .find(|(_, _, k, _, _, _, _)| *k == key)
+                .map(|(id, _, _, _, _, _, _)| (*id).to_string())
+                .unwrap_or_else(|| format!("doubao-{}", key));
+            out.push(ModelInfo { id, name: name.to_string(), context_window: Some(256_000),
+                max_tokens: None, credit_multiplier: None, supports_images: Some(false) });
+        }
+    }
+    if out.is_empty() { Ok(doubao_models()) } else { Ok(out) }
+}
+
+/// 豆包桌面主端点对话：主 `/chat/completion` 失败（404/参数/协议）自动回退旧 `/samantha/chat/completion`。
+pub async fn doubao_main_chat_stream(
+    cred: &Cred, messages: &[Value], system: &str, model: &str, reasoning_effort: Option<&str>,
+) -> Result<EventStream, String> {
+    let session = doubao_session(cred).await?;
+    let url = format!("{}?{}", DOUBAO_MAIN_CHAT_URL, doubao_desktop_query(&session, &uuid::Uuid::new_v4().to_string()));
+    let body = crate::protocol::doubao_main_chat_body(messages, system, model, reasoning_effort);
+    let mut req = stream_client().post(url);
+    for (k, v) in doubao_desktop_headers(&session) { req = req.header(k, v); }
+    let resp = req.json(&body).send().await.map_err(|e| format!("豆包网络错误：{e}"))?;
+    let status = resp.status();
+    let is_sse = resp.headers().get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok()).unwrap_or("").contains("text/event-stream");
+    let legacy_body = crate::protocol::doubao_chat_body(messages, system, model);
+    let cred_copy = cred.clone();
+    let fallback = move || {
+        let cred = cred_copy.clone();
+        let body = legacy_body.clone();
+        Box::pin(async move { doubao_chat_stream(&cred, body).await }) as StreamBoxFuture
+    };
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        if let Ok(k) = doubao_profile_key(&cred) { invalidate_doubao_session(&k); }
+        return Err(doubao_error_text(status, &resp.text().await.unwrap_or_default()));
+    }
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        if text.contains("710012001") || text.contains("登录已过期") {
+            if let Ok(k) = doubao_profile_key(&cred) { invalidate_doubao_session(&k); }
+            return Err(doubao_error_text(status, &text));
+        }
+        // 404 / 5xx / 参数错误：旧端点兜底（与插件 fallback_mode=auto 一致）
+        return fallback().await;
+    }
+    if !is_sse {
+        let text = resp.text().await.unwrap_or_default();
+        if text.contains("710012001") || text.contains("登录已过期") {
+            if let Ok(k) = doubao_profile_key(&cred) { invalidate_doubao_session(&k); }
+            return Err(doubao_error_text(status, &text));
+        }
+        return fallback().await;
+    }
+    // 主端点返回了 SSE 但首帧即参数/协议错误时，无内容地切到旧端点。
+    let main = parse_doubao_main_sse(into_sse_stream(resp.bytes_stream())).map(|ev| match ev {
+        Ok(StreamEvent::Error(msg, code))
+            if matches!(code.as_str(), "710020202" | "710010702" | "format") =>
+        Err(format!("{STREAM_DISCONNECT_PREFIX}（主端点不兼容，回退旧端点）：{msg}")),
+        other => other,
+    });
+    Ok(retry_stream_with(Box::pin(main), fallback))
+}
+
+/// 豆包旧端点对话：同一账号的 Cookie 会话 → samantha SSE → OpenAI 事件流。
 pub async fn doubao_chat_stream(cred: &Cred, body: Value) -> Result<EventStream, String> {
     let session = doubao_session(cred).await?;
-    let mut url = reqwest::Url::parse(DOUBAO_CHAT_URL).map_err(|e| e.to_string())?;
+    let mut url = reqwest::Url::parse(DOUBAO_LEGACY_CHAT_URL).map_err(|e| e.to_string())?;
     let web_id = if session.web_id.is_empty() { &session.device_id } else { &session.web_id };
     let tea_uuid = if session.tea_uuid.is_empty() { web_id } else { &session.tea_uuid };
     let web_tab_id = uuid::Uuid::new_v4().to_string();
@@ -1403,7 +1636,6 @@ pub async fn doubao_chat_stream(cred: &Cred, body: Value) -> Result<EventStream,
     }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        // 有些错误是 HTTP 200 + JSON，另一些是 4xx；这里是 4xx/5xx 分支。
         if body.contains("710012001") || body.contains("登录已过期") {
             if let Ok(k) = doubao_profile_key(cred) { invalidate_doubao_session(&k); }
         }
@@ -1413,8 +1645,6 @@ pub async fn doubao_chat_stream(cred: &Cred, body: Value) -> Result<EventStream,
         .and_then(|v| v.to_str().ok()).unwrap_or("").contains("text/event-stream");
     if !is_sse {
         let body = resp.text().await.unwrap_or_default();
-        // 豆包过期会话经常返回 HTTP 200 + JSON {"code":710012001}，必须清缓存，
-        // 否则接下来 3 分钟还会继续拿同一个死会话。
         if body.contains("710012001") || body.contains("登录已过期") {
             if let Ok(k) = doubao_profile_key(cred) { invalidate_doubao_session(&k); }
         }

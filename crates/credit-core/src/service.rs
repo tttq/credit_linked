@@ -802,7 +802,7 @@ impl Service {
         if st.checked {
             // 已领取也要把今日奖励额落库，本地签到账本/账号路由才能显示真实额度。
             return Ok(CheckinOutcome { provider: provider.into(), uid: uid.into(), status: "already".into(), amount: st.reward_amount,
-                message: if provider == "trae" { Some("今日已签到（9095）".into()) } else { None } });
+                message: None });
         }
         let receipt = adapter.claim(cred, &st).await;
         // A claim POST can be accepted even if its response is an auth/format/timeout
@@ -1483,5 +1483,4 @@ mod minimax_refresh_tests {
         assert_eq!(cred_expiry_ms("minimax", &c), Some(1_900_000_000_000));
     }
 }
-
 
