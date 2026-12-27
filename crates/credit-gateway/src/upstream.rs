@@ -379,6 +379,8 @@ enum SseKind {
     Trae,
     /// Trae CN SOLO agent-v3 任务通道（thought/tool_call/turn_completion）
     TraeAgent,
+    /// Trae CN v5 generate（output_text_delta / reasoning_delta / tool_call_delta / request_completion）
+    TraeV5,
     /// 豆包网页 samantha/chat/completion（event_type 2001/2003/2008/10040）
     DoubaoSamantha,
     /// 豆包桌面端主端点 chat/completion（event: SSE_ACK / STREAM_CHUNK / CHUNK_DELTA / SSE_REPLY_END）
@@ -393,6 +395,15 @@ struct AgentCall {
     id: String,
     name: String,
     pieces: Vec<Value>,
+}
+
+/// Trae v5 的 tool_call_delta 聚合：args 按字符串分片直接拼接
+#[derive(Debug, Clone, Default)]
+struct V5Call {
+    key: String,
+    id: String,
+    name: String,
+    args: String,
 }
 
 /// SSE 泵：拉 chunk → 缓冲 → 逐条吐事件
@@ -423,6 +434,12 @@ struct Pump {
     doubao_done: bool,
     /// 豆包主端点：10040 思考容器的 block_id，用于把子块判成 reasoning
     doubao_thinking_ids: std::collections::HashSet<String>,
+    /// Trae v5：聚合中的工具调用
+    v5_calls: Vec<V5Call>,
+    /// Trae v5：request_completion 的 finish_reason
+    v5_finish: Option<String>,
+    /// Trae v5：是否已收到 request_completion（之后的事件忽略）
+    v5_done: bool,
 }
 
 impl Pump {
@@ -445,6 +462,9 @@ impl Pump {
             doubao_think: String::new(),
             doubao_done: false,
             doubao_thinking_ids: Default::default(),
+            v5_calls: Vec::new(),
+            v5_finish: None,
+            v5_done: false,
         }
     }
     fn feed(&mut self, chunk: &[u8]) {
@@ -478,6 +498,14 @@ impl Pump {
                 }
                 SseKind::TraeAgent => {
                     let evs = self.decode_agent(&name, &data);
+                    let mut it = evs.into_iter();
+                    if let Some(first) = it.next() {
+                        self.queue.extend(it);
+                        return Some(first);
+                    }
+                }
+                SseKind::TraeV5 => {
+                    let evs = self.decode_trae_v5(&name, &data);
                     let mut it = evs.into_iter();
                     if let Some(first) = it.next() {
                         self.queue.extend(it);
@@ -857,6 +885,108 @@ impl Pump {
         out
     }
 
+    /// Trae v5 事件 → 统一事件（output_text_delta / reasoning_delta /
+    /// tool_call_delta / token_usage / request_completion / error）。
+    fn decode_trae_v5(&mut self, event: &str, data: &str) -> Vec<StreamEvent> {
+        if self.v5_done { return Vec::new(); }
+        if data == "[DONE]" {
+            self.v5_done = true;
+            return self.flush_v5();
+        }
+        let Ok(d) = serde_json::from_str::<Value>(data) else { return Vec::new(); };
+        match event {
+            "output_text_delta" => {
+                if let Some(s) = d.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.agent_text = true;
+                    return vec![StreamEvent::Text(s.to_string())];
+                }
+                Vec::new()
+            }
+            "reasoning_delta" => {
+                if let Some(s) = d.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.agent_text = true;
+                    return vec![StreamEvent::Reasoning(s.to_string())];
+                }
+                Vec::new()
+            }
+            "tool_call_delta" => {
+                let tcid = d.get("tool_call_id").or_else(|| d.get("id")).and_then(Value::as_str).unwrap_or("");
+                let idx = d.get("index").and_then(Value::as_i64);
+                let key = if !tcid.is_empty() { tcid.to_string() } else { format!("idx:{}", idx.unwrap_or(0)) };
+                let pos = match self.v5_calls.iter().position(|c| c.key == key) {
+                    Some(p) => p,
+                    None => { self.v5_calls.push(V5Call { key, ..Default::default() }); self.v5_calls.len() - 1 }
+                };
+                let call = &mut self.v5_calls[pos];
+                if !tcid.is_empty() { call.id = tcid.to_string(); }
+                if let Some(n) = d.get("tool_name").or_else(|| d.get("name")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    call.name = n.to_string();
+                }
+                match d.get("arguments_delta").or_else(|| d.get("arguments")) {
+                    Some(Value::String(s)) if !s.is_empty() => call.args.push_str(s),
+                    Some(v) if !v.is_null() => call.args.push_str(&v.to_string()),
+                    _ => {}
+                }
+                Vec::new()
+            }
+            "token_usage" => {
+                let u = d.get("usage").filter(|u| u.is_object()).unwrap_or(&d);
+                let input = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let output = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let total = u.get("total_tokens").and_then(Value::as_u64);
+                if input > 0 || output > 0 { vec![StreamEvent::Usage { input, output, total }] } else { Vec::new() }
+            }
+            "request_completion" => {
+                self.v5_done = true;
+                let fr = d.get("finish_reason").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                self.v5_finish = Some(match fr.as_str() {
+                    "length" | "max_tokens" => "length".into(),
+                    "tool_use" | "tool_calls" => "tool_calls".into(),
+                    _ => "stop".into(),
+                });
+                self.flush_v5()
+            }
+            "error" => {
+                let code = match d.get("code") {
+                    Some(Value::Number(n)) => n.to_string(),
+                    Some(Value::String(s)) => s.clone(),
+                    _ => d.pointer("/error/code").and_then(|c| c.as_i64()).map(|c| c.to_string()).unwrap_or_default(),
+                };
+                let msg = d.get("message").or_else(|| d.get("msg")).and_then(Value::as_str).filter(|s| !s.is_empty())
+                    .or_else(|| d.pointer("/error/message").and_then(Value::as_str))
+                    .unwrap_or("Trae v5 返回错误");
+                let code = if code.is_empty() { "-1".to_string() } else { code };
+                vec![StreamEvent::Error(format!("{msg} [v5:error:{code}]"), code)]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// v5 收尾：产出聚合后的工具调用 + Done；整轮无正文无调用 → 明确错误
+    fn flush_v5(&mut self) -> Vec<StreamEvent> {
+        let mut out = Vec::new();
+        let mut idx = 0u32;
+        let calls = std::mem::take(&mut self.v5_calls);
+        for c in calls {
+            if c.name.is_empty() { continue; }
+            let name = c.name.strip_prefix(crate::trae_v5::V5_MCP_PREFIX).unwrap_or(&c.name).to_string();
+            out.push(StreamEvent::ToolCall {
+                index: idx,
+                id: if c.id.is_empty() { None } else { Some(c.id) },
+                name: Some(name),
+                arguments: Some(if c.args.is_empty() { "{}".to_string() } else { c.args }),
+            });
+            idx += 1;
+        }
+        if idx == 0 && !self.agent_text {
+            out.push(StreamEvent::Error("Trae v5 没有返回内容".into(), "upstream".into()));
+            return out;
+        }
+        let finish = if idx > 0 { "tool_calls".to_string() } else { self.v5_finish.clone().unwrap_or_else(|| "stop".into()) };
+        out.push(StreamEvent::Done { finish });
+        out
+    }
+
     /// 流结束后的残余帧
     fn take_tail(&mut self) -> Option<StreamEvent> {
         if let Some(ev) = self.queue.pop_front() {
@@ -872,6 +1002,7 @@ impl Pump {
             SseKind::OpenAi => self.decode_openai(&data),
             SseKind::Trae => decode_trae_event(&name, &data),
             SseKind::TraeAgent => self.decode_agent(&name, &data),
+            SseKind::TraeV5 => self.decode_trae_v5(&name, &data),
             SseKind::DoubaoSamantha => self.decode_doubao(&name, &data),
             SseKind::DoubaoMain => self.decode_doubao_main(&name, &data),
         };
@@ -1287,6 +1418,12 @@ pub fn parse_trae_agent_sse(
             }
         }
     }))
+}
+
+/// agent tool_call 参数分片合并：字符串按「完整前缀替换 / 否则追加」，其它值取最新。
+/// Trae CN v5 generate SSE → 统一事件流。
+pub fn parse_trae_v5_sse(stream: impl Stream<Item = Result<bytes::Bytes, String>> + Send + 'static) -> EventStream {
+    pump_stream(SseKind::TraeV5, Box::pin(stream))
 }
 
 /// agent tool_call 参数分片合并：字符串按「完整前缀替换 / 否则追加」，其它值取最新。

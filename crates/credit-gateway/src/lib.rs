@@ -12,6 +12,7 @@ pub mod protocol;
 pub mod router;
 pub mod server;
 pub mod trae_agent;
+pub mod trae_v5;
 pub mod upstream;
 
 pub use router::{RouteRule, Router};

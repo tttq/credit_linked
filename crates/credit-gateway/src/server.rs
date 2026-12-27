@@ -1548,6 +1548,16 @@ async fn dispatch_once(
         Platform::Trae | Platform::TraeEnterprise | Platform::TraeIntl => {
             let intl = platform == Platform::TraeIntl;
             let enterprise = platform == Platform::TraeEnterprise || (platform == Platform::Trae && Router::is_enterprise_cred(cred));
+            // v5 通道：官方客户端 3.4.44 的当前对话协议（/api/agent/v5/generate，
+            // X-Harness:true + 15 位 device_id）。2026-12-26 起旧 llm_utils_chat /
+            // create_agent_task 对非官方客户端统一 4011 access_rejected；v5 实测仍通。
+            if !intl && !enterprise {
+                let v5_body = crate::trae_v5::chat_body(messages, system, model, tools, tool_choice);
+                match crate::trae_v5::chat_stream(cred, &v5_body).await {
+                    Ok(s) => return Ok(s),
+                    Err(e) => eprintln!("[gateway] Trae v5 通道失败，回退旧通道：{e}"),
+                }
+            }
             // 模型只在列出它的 function 下可调用：先用模型目录映射的 function，再按优先级回退
             let mut funcs: Vec<String> = Vec::new();
             if let Some(f) = upstream::trae_model_function(model) { funcs.push(f); }
