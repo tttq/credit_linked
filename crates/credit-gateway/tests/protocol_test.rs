@@ -35,6 +35,29 @@ fn test_trae_chat_body() {
     assert!(body["session_id"].is_string());
 }
 
+/// 回归（2026-12-27）：Trae SOLO 上游要求每条 message 的 content 必须是内容块数组。
+/// 传字符串会被 4001 拒绝：cannot unmarshal string into Go struct field
+/// LLMRawMessage.messages.content of type []*idecopilot.LLMRawMessageContent。
+#[test]
+fn test_trae_chat_body_content_is_always_blocks() {
+    let msgs = serde_json::json!([
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "ok", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "result"}
+    ]);
+    let body = credit_gateway::protocol::trae_chat_body(msgs.as_array().unwrap(), "sys", "glm-5.2", "solo_work_lite", None, None, false);
+    for (i, m) in body["messages"].as_array().unwrap().iter().enumerate() {
+        assert!(m["content"].is_array(), "messages[{i}].content 必须是数组: {m}");
+        assert_eq!(m["content"][0]["type"], "text");
+    }
+    assert_eq!(body["messages"][0]["content"][0]["text"], "sys");
+    assert_eq!(body["messages"][1]["content"][0]["text"], "hi");
+    let call = &body["messages"][2]["tool_calls"][0];
+    assert_eq!(call["function_call"]["name"], "read_file");
+    assert!(call.get("function").is_none());
+    assert_eq!(body["messages"][3]["tool_call_id"], "c1");
+}
+
 /// 回归（2026-11-24）：Trae/Qoder 曾把 system 提示词整体丢弃
 /// —— 导致 Agent 拿不到「项目目录 / 必须用工具」指令，
 /// 模型退化成纯文本作答（不执行工具、目录猜错）。
@@ -47,7 +70,7 @@ fn test_trae_and_qoder_keep_system_prompt_as_first_message() {
     // Trae
     let t = credit_gateway::protocol::trae_chat_body(msgs.as_array().unwrap(), sys, "glm-5.2", "solo_work_lite", None, None, false);
     assert_eq!(t["messages"][0]["role"], "system");
-    assert_eq!(t["messages"][0]["content"], sys);
+    assert_eq!(t["messages"][0]["content"][0]["text"], sys);
     // system 必须在 user 之前
     assert_eq!(t["messages"][1]["role"], "user");
 

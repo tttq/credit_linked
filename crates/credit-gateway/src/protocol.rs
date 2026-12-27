@@ -401,9 +401,9 @@ pub fn trae_chat_body(messages: &[Value], system: &str, model: &str, function: &
     let mut msgs: Vec<Value> = Vec::new();
     // system 置首（官方 prepareSoloBody 的 messages 形状）
     if !system.trim().is_empty() {
-        msgs.push(json!({ "role": "system", "content": system }));
+        msgs.push(json!({ "role": "system", "content": [{ "type": "text", "text": system }] }));
     }
-    msgs.extend(messages.iter().cloned());
+    msgs.extend(messages.iter().map(trae_wire_message));
     let mut body = json!({
         "messages": msgs,
         "model": model,
@@ -424,6 +424,44 @@ pub fn trae_chat_body(messages: &[Value], system: &str, model: &str, function: &
         body["reasoning_effort"] = json!(effort);
     }
     body
+}
+
+/// 一条 OpenAI message → Trae SOLO 线格式。
+///
+/// 上游 Go 结构体要求 `messages[].content` 是 `[]LLMRawMessageContent`：
+/// 传字符串会 4001 `cannot unmarshal string into Go struct field
+/// LLMRawMessage.messages.content of type []*idecopilot.LLMRawMessageContent`。
+/// 对齐官方 `buildRequestBody`：字符串 content 包成 `[{type:"text",text}]`，
+/// 只保留 text / image_url 块；assistant 的 `tool_calls[].function` 改名为
+/// `function_call`；`developer` 改写成 `system`。tool 消息保留 `tool_call_id`。
+fn trae_wire_message(message: &Value) -> Value {
+    let mut m = message.clone();
+    let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user").to_string();
+    if role == "developer" { m["role"] = json!("system"); }
+    m["content"] = match m.get("content") {
+        Some(Value::String(s)) => json!([{ "type": "text", "text": s }]),
+        Some(Value::Array(parts)) => Value::Array(parts.iter().filter_map(|p| match p.get("type").and_then(|t| t.as_str()) {
+            Some("text") => p.get("text").and_then(|t| t.as_str()).map(|text| json!({ "type": "text", "text": text })),
+            Some("image_url") => p.pointer("/image_url/url").and_then(|u| u.as_str())
+                .map(|url| json!({ "type": "image_url", "image_url": { "url": url } })),
+            _ => None,
+        }).collect()),
+        _ => json!([]),
+    };
+    if role == "assistant" {
+        if let Some(calls) = m.get("tool_calls").and_then(|c| c.as_array()) {
+            let converted: Vec<Value> = calls.iter().map(|call| {
+                let mut next = call.clone();
+                if let Some(f) = next.get("function").cloned() {
+                    next["function_call"] = f;
+                    if let Some(obj) = next.as_object_mut() { obj.remove("function"); }
+                }
+                next
+            }).collect();
+            m["tool_calls"] = json!(converted);
+        }
+    }
+    m
 }
 
 /// OpenAI messages → 上游 messages（string content 展平为 [{type:"text"}]；developer→system）
