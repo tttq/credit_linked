@@ -1120,8 +1120,12 @@ async fn chat_completions(
                     let api_key_failure = platform == Platform::Zcode
                         && msg.contains("ZCode(API Key)");
                     // 额度/限频类也视作可切换（各平台错误文案与业务码不一）
-                    let quota_exhausted = is_account_unavailable(platform, &code, &msg);
-                    let failover_worthy = !api_key_failure
+                    // Trae CN 自 2026-12-26 起只对官方 App 放行：chat 与 agent task 两条通道、
+                    // 所有账号对非官方客户端统一 403 `4011 access_rejected [U002]`。这不是额度
+                    // 或账号故障，冷却换号/换设备都无效——明示原因并停止重试。
+                    let trae_app_block = is_trae_app_block(platform, &msg);
+                    let quota_exhausted = is_account_unavailable(platform, &code, &msg) && !trae_app_block;
+                    let failover_worthy = !trae_app_block && !api_key_failure
                         && (code == "auth" || code == "rate" || code == "network" || code == "upstream" || quota_exhausted);
                     if quota_exhausted && !api_key_failure {
                         // 额度类：**不标 failed**（账号健康，只是当天用完），改为冷却 + 换号。
@@ -1165,6 +1169,9 @@ async fn chat_completions(
                             _ => final_msg,
                         };
                     }
+                    if trae_app_block {
+                        final_msg = format!("{msg} | Trae CN 自 2026-12-26 起只对官方 App 放行（4011 access_rejected [U002]）：chat 与 agent task 两条通道、所有账号都会被拒，换账号 / 重新登录 / 换设备都无效。请改用其他平台（MiniMax / WorkBuddy 等），或直接在 Trae 客户端里使用。");
+                    }
                     last_error = Some((code, final_msg));
                     if !failover_worthy {
                         break 'outer;
@@ -1199,6 +1206,14 @@ fn cred_can_failover(platform: Platform, c: &Cred) -> bool {
     if !c.token.is_empty() { return true; }
     platform == Platform::Doubao
         && c.meta.get("profileKey").and_then(Value::as_str).is_some_and(|k| !k.is_empty())
+}
+
+/// 平台业务码中属于「账号当前不可用、但账号本身健康」的集合。
+/// Trae CN 自 2026-12-26 起对非官方客户端的统一拒绝：HTTP 403 `4011 access_rejected [U002]`。
+/// 两条通道、所有账号、任意设备/版本都一样（dsh-trae-suite 0.2.1 实测）；不是额度或账号故障。
+fn is_trae_app_block(platform: Platform, msg: &str) -> bool {
+    matches!(platform, Platform::Trae | Platform::TraeEnterprise | Platform::TraeIntl)
+        && msg.to_ascii_lowercase().contains("access_rejected")
 }
 
 /// 平台业务码中属于「账号当前不可用、但账号本身健康」的集合。
@@ -2414,8 +2429,17 @@ mod tool_args_tests {
 }
 #[cfg(test)]
 mod route_quota_tests {
-    use super::{is_account_unavailable, looks_like_auth_error, quota_key};
+    use super::{is_account_unavailable, is_trae_app_block, looks_like_auth_error, quota_key};
     use crate::protocol::Platform;
+
+    #[test]
+    fn trae_access_rejected_is_app_block() {
+        let msg = "upstream HTTP 403: {\"code\":4011,\"message\":\"access_rejected [U002]\"}";
+        assert!(is_trae_app_block(Platform::Trae, msg));
+        assert!(is_trae_app_block(Platform::TraeIntl, msg));
+        assert!(!is_trae_app_block(Platform::Trae, "upstream HTTP 400: {\"code\":4001}"));
+        assert!(!is_trae_app_block(Platform::Minimax, msg));
+    }
 
     #[test]
     fn trae_4011_is_throttle_not_auth() {
