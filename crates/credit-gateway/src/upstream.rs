@@ -257,6 +257,20 @@ pub fn trae_model_function(model: &str) -> Option<String> {
     trae_function_cache().lock().ok()?.get(model).cloned()
 }
 
+/// 模型 → v5 agent_type 分组缓存（solo_agent_lite / solo_agent_remote）。
+/// 由 trae_fetch_models 从官方目录填充：同一模型可同时出现在两组 — 都可用，lite 优先；
+/// 只在 solo_agent_remote 的模型（deepseek-v4.1-flash-1214 / qwen3.8-flash / Kuka-T ...）
+/// 用 lite 请求会被上游 403 4011 access_rejected，必须走 remote。
+fn trae_agent_type_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 查询模型的 v5 agent_type（solo_agent_lite / solo_agent_remote）；未抓过目录返回 None。
+pub fn trae_agent_type(model: &str) -> Option<String> {
+    trae_agent_type_cache().lock().ok()?.get(model).cloned()
+}
+
 /// Trae 模型目录：GET {remote}/models?functions=...
 pub async fn trae_fetch_models(cred: &Cred, intl: bool) -> Result<Vec<ModelInfo>, PlatformError> {
     let base = if intl { TRAE_AI_REMOTE_BASE } else { TRAE_CN_REMOTE_BASE };
@@ -299,6 +313,32 @@ pub async fn trae_fetch_models(cred: &Cred, intl: bool) -> Result<Vec<ModelInfo>
     if !fn_map.is_empty() {
         if let Ok(mut cache) = trae_function_cache().lock() {
             for (k, v) in fn_map { cache.insert(k, v); }
+        }
+    }
+    // v5 agent_type 分组：记录 solo_agent_lite / solo_agent_remote 两组各有哪些模型。
+    // lite 优先：同时出现在两组的模型走 lite；只在 remote 组的（deepseek-v4.1-flash-1214、
+    // qwen3.8-flash、Kuka-T、doubao-seed-2.2-turbo）必须 remote，否则 4011 access_rejected。
+    {
+        let mut lite: Vec<String> = Vec::new();
+        let mut remote: Vec<String> = Vec::new();
+        for entry in &list {
+            let fname = entry.get("function").and_then(|f| f.as_str()).unwrap_or("");
+            let Some(models) = entry.get("models").and_then(|m| m.as_array()) else { continue };
+            for m in models {
+                let name = m.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                if name.is_empty() { continue; }
+                match fname {
+                    "solo_agent_lite" => lite.push(name.to_string()),
+                    "solo_agent_remote" => remote.push(name.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        if !lite.is_empty() || !remote.is_empty() {
+            if let Ok(mut c) = trae_agent_type_cache().lock() {
+                for n in remote { c.insert(n, "solo_agent_remote".to_string()); }
+                for n in lite { c.insert(n, "solo_agent_lite".to_string()); }
+            }
         }
     }
     if !grouped {
@@ -440,6 +480,8 @@ struct Pump {
     v5_finish: Option<String>,
     /// Trae v5：是否已收到 request_completion（之后的事件忽略）
     v5_done: bool,
+    /// Trae v5：本次请求声明的工具名（mcp_codex_ 前缀已剥），未声明的调用是 Trae 内部工具
+    v5_declared: std::collections::HashSet<String>,
 }
 
 impl Pump {
@@ -465,6 +507,7 @@ impl Pump {
             v5_calls: Vec::new(),
             v5_finish: None,
             v5_done: false,
+            v5_declared: Default::default(),
         }
     }
     fn feed(&mut self, chunk: &[u8]) {
@@ -966,17 +1009,33 @@ impl Pump {
     fn flush_v5(&mut self) -> Vec<StreamEvent> {
         let mut out = Vec::new();
         let mut idx = 0u32;
+        let mut dropped: Vec<String> = Vec::new();
         let calls = std::mem::take(&mut self.v5_calls);
         for c in calls {
             if c.name.is_empty() { continue; }
             let name = c.name.strip_prefix(crate::trae_v5::V5_MCP_PREFIX).unwrap_or(&c.name).to_string();
+            // 未声明的工具调用是 Trae 自己的内部工具（ToolSearch / Task / …）——不能透传给客户端，
+            // 否则 DSH 报 unknown tool "Task" / "ToolSearch"。
+            if !self.v5_declared.contains(&name) {
+                if !dropped.contains(&name) { dropped.push(name); }
+                continue;
+            }
             out.push(StreamEvent::ToolCall {
                 index: idx,
                 id: if c.id.is_empty() { None } else { Some(c.id) },
                 name: Some(name),
-                arguments: Some(if c.args.is_empty() { "{}".to_string() } else { c.args }),
+                arguments: Some(Self::v5_args_json(&c.args)),
             });
             idx += 1;
+        }
+        if idx == 0 && !dropped.is_empty() {
+            // 只回了内部工具调用：回一条系统提示（不静默丢弃），让模型直接自己完成。
+            out.push(StreamEvent::Text(format!(
+                "（系统提示）工具 {} 在当前客户端不可用，请不要调用它，直接完成上面这项工作。",
+                dropped.join(" / ")
+            )));
+            out.push(StreamEvent::Done { finish: "stop".into() });
+            return out;
         }
         if idx == 0 && !self.agent_text {
             out.push(StreamEvent::Error("Trae v5 没有返回内容".into(), "upstream".into()));
@@ -986,6 +1045,42 @@ impl Pump {
         out.push(StreamEvent::Done { finish });
         out
     }
+
+/// v5 的 arguments 有两种流式形态：
+/// 1) 完整 JSON 文本按字符分片（拼起来是合法 JSON）；
+/// 2) 按 key 的 JSON 对象分片（`{"city":"杭"}{"city":"州"}`、`{"tool_names":["a"]}{"tool_names":["b"]}`）。
+/// 先整体解析；失败再把连续 JSON 对象按「字符串拼接 / 数组追加 / 对象递归」合并。
+fn v5_args_json(raw: &str) -> String {
+    let text = raw.trim();
+    if text.is_empty() { return "{}".to_string(); }
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        if v.is_object() { return serde_json::to_string(&v).unwrap_or_else(|_| text.to_string()); }
+    }
+    let mut merged = serde_json::Map::new();
+    let mut count = 0usize;
+    let mut ok = true;
+    for item in serde_json::Deserializer::from_str(text).into_iter::<Value>() {
+        match item {
+            Ok(Value::Object(obj)) => { Self::merge_v5_arg_object(&mut merged, &obj); count += 1; }
+            _ => { ok = false; break; }
+        }
+    }
+    if ok && count > 0 {
+        return serde_json::to_string(&Value::Object(merged)).unwrap_or_else(|_| text.to_string());
+    }
+    text.to_string()
+}
+
+fn merge_v5_arg_object(dst: &mut serde_json::Map<String, Value>, delta: &serde_json::Map<String, Value>) {
+    for (k, v) in delta {
+        match (dst.get_mut(k), v) {
+            (Some(Value::String(prev)), Value::String(s)) => prev.push_str(s),
+            (Some(Value::Array(prev)), Value::Array(a)) => prev.extend(a.iter().cloned()),
+            (Some(Value::Object(prev)), Value::Object(o)) => Self::merge_v5_arg_object(prev, o),
+            _ => { dst.insert(k.clone(), v.clone()); }
+        }
+    }
+}
 
     /// 流结束后的残余帧
     fn take_tail(&mut self) -> Option<StreamEvent> {
@@ -1421,9 +1516,45 @@ pub fn parse_trae_agent_sse(
 }
 
 /// agent tool_call 参数分片合并：字符串按「完整前缀替换 / 否则追加」，其它值取最新。
-/// Trae CN v5 generate SSE → 统一事件流。
-pub fn parse_trae_v5_sse(stream: impl Stream<Item = Result<bytes::Bytes, String>> + Send + 'static) -> EventStream {
-    pump_stream(SseKind::TraeV5, Box::pin(stream))
+/// Trae CN v5 generate SSE → 统一事件流（带本次声明的工具名，用于过滤内部工具调用）。
+pub fn parse_trae_v5_sse(
+    stream: impl Stream<Item = Result<bytes::Bytes, String>> + Send + 'static,
+    declared: std::collections::HashSet<String>,
+) -> EventStream {
+    let mut p = Pump::new(SseKind::TraeV5, Box::pin(stream));
+    p.v5_declared = declared;
+    Box::pin(futures_util::stream::unfold(p, |mut p| async move {
+        loop {
+            if let Some(ev) = p.pop() {
+                if matches!(ev, StreamEvent::Done { .. }) {
+                    p.finished = true;
+                }
+                return Some((Ok(ev), p));
+            }
+            if p.done {
+                return p.take_tail().map(|ev| (Ok(ev), p));
+            }
+            let next = if p.finished {
+                match tokio::time::timeout(Duration::from_millis(2000), p.stream.next()).await {
+                    Ok(v) => v,
+                    Err(_) => return p.take_tail().map(|ev| (Ok(ev), p)),
+                }
+            } else {
+                p.stream.next().await
+            };
+            match next {
+                Some(Ok(chunk)) => p.feed(&chunk),
+                Some(Err(e)) => return Some((Err(stream_error_message(&e)), p)),
+                None => {
+                    p.done = true;
+                    if let Some(ev) = p.take_tail() {
+                        return Some((Ok(ev), p));
+                    }
+                    return None;
+                }
+            }
+        }
+    }))
 }
 
 /// agent tool_call 参数分片合并：字符串按「完整前缀替换 / 否则追加」，其它值取最新。

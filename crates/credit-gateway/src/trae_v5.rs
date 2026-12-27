@@ -133,12 +133,14 @@ fn tool_capabilities(tools: &[Value], tool_choice: Option<&Value>) -> Option<Val
 }
 
 /// 构建 v5 首轮请求体（无状态：完整对话拍平进 user_message，system 进 raw_rules）。
-/// v5 agent_type：目录里只在 `solo_agent_remote` 组出现的模型必须走 remote，
-/// 其余模型 `solo_agent_lite` 即可（2026-12-27 实测：qwen3.8-flash remote 成功、lite 报错）。
-pub fn agent_type_for(model: &str) -> &'static str {
+/// v5 agent_type：优先用目录分组缓存（lite 优先；只在 remote 组的必须 remote），
+/// 没抓过目录时用兜底名单（2026-12-27 实测：qwen3.8-flash remote 成功、lite 报错；
+/// deepseek-v4.1-flash-1214 同样只在 remote 组）。
+pub fn agent_type_for(model: &str) -> String {
+    if let Some(t) = crate::upstream::trae_agent_type(model) { return t; }
     match model {
-        "qwen3.8-flash" | "Kuka-T" => "solo_agent_remote",
-        _ => "solo_agent_lite",
+        "qwen3.8-flash" | "Kuka-T" | "deepseek-v4.1-flash-1214" | "doubao-seed-2.2-turbo" => "solo_agent_remote".to_string(),
+        _ => "solo_agent_lite".to_string(),
     }
 }
 
@@ -176,5 +178,14 @@ pub async fn chat_stream(cred: &Cred, body: &Value) -> Result<EventStream, Strin
     let mut req = upstream::stream_client().post(TRAE_V5_URL).json(body);
     for (k, v) in headers(cred) { req = req.header(k, v); }
     let resp = upstream::send_sse(req).await?;
-    Ok(upstream::parse_trae_v5_sse(upstream::into_sse_stream(resp.bytes_stream())))
+    // 本次声明的工具名（mcp_codex_<name> → <name>）：未声明的工具调用是 Trae 内部工具
+    // （ToolSearch / Task …），不能透传给客户端（否则 DSH 报 unknown tool）。
+    let declared: std::collections::HashSet<String> = body
+        .pointer("/run_context/capabilities/available_tool_list")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str)
+            .map(|s| s.strip_prefix(V5_MCP_PREFIX).unwrap_or(s).to_string())
+            .collect())
+        .unwrap_or_default();
+    Ok(upstream::parse_trae_v5_sse(upstream::into_sse_stream(resp.bytes_stream()), declared))
 }
