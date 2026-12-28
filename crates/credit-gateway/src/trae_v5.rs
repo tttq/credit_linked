@@ -232,22 +232,20 @@ pub fn agent_type_for(model: &str) -> String {
     }
 }
 
-/// 带客户端工具请求时的模型能力适配。
+/// 模型能力适配：对 Trae 服务端绑定云端 ToolSearch 策略的模型始终映射到同系列 lite 模型。
 /// 逆向本地 Trae CN 3.4.44 与四组 v5 字段变体实测：Trae 服务端按模型名给这几款模型
 /// 固定下发 `allowed_tool_names: ["ToolSearch"]`（云端 agent 的工具发现/执行链路，
 /// 对应 libharness 的 cloud_invoke），与 agent_type / capabilities 结构无关；客户端用
 /// tool_results 代答还会被 5100013 拒绝。因此这些模型无法直接调用 DSH 的本地 MCP 工具。
-/// 带 tools 的请求自动映射到同系列、支持本地 MCP 工具的 solo_agent_lite 模型；
-/// 纯对话（无 tools）仍用原模型，不损失其能力。
-fn v5_model_for_tools(model: &str, has_tools: bool) -> (&'static str, &'static str) {
-    if has_tools {
-        match model {
-            "deepseek-v4.1-flash-1214" => return ("deepseek-v4.1-flash", "solo_agent_lite"),
-            "qwen3.8-flash" => return ("qwen3.8-max", "solo_agent_lite"),
-            "Kuka-T" => return ("Doubao-Seed-Code", "solo_agent_lite"),
-            "doubao-seed-2.2-turbo" => return ("Doubao-Seed-2.1-Turbo", "solo_agent_lite"),
-            _ => {}
-        }
+/// 不只带工具请求：纯对话时这些模型同样会触发服务端 allowed_tool_names=["ToolSearch"]，
+/// 进而产生空轮 / completed with no content。统一映射后响应仍返回用户请求的模型名。
+fn v5_model_for_tools(model: &str) -> (&'static str, &'static str) {
+    match model {
+        "deepseek-v4.1-flash-1214" => return ("deepseek-v4.1-flash", "solo_agent_lite"),
+        "qwen3.8-flash" => return ("qwen3.8-max", "solo_agent_lite"),
+        "Kuka-T" => return ("Doubao-Seed-Code", "solo_agent_lite"),
+        "doubao-seed-2.2-turbo" => return ("Doubao-Seed-2.1-Turbo", "solo_agent_lite"),
+        _ => {}
     }
     ("", "")
 }
@@ -337,8 +335,7 @@ fn build_chat_body(
     }
     // conversation_id 稳定 24hex（同会话重连续轮也保持一致）
     let conv: String = Sha256::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>()[..24].to_string();
-    let has_tools = tool_capabilities(tools, tool_choice).is_some();
-    let (adapted_model, adapted_type) = v5_model_for_tools(model, has_tools);
+    let (adapted_model, adapted_type) = v5_model_for_tools(model);
     let (wire_model, wire_type) = if !adapted_model.is_empty() {
         (adapted_model.to_string(), adapted_type.to_string())
     } else {
@@ -494,7 +491,7 @@ pub async fn chat_stream(
         let mut buffered = Vec::new();
         let mut hit_4026 = false;
         let mut empty_done = false;
-        while let Some(ev) = stream.next().await {
+        while let Ok(Some(ev)) = tokio::time::timeout(std::time::Duration::from_secs(8), stream.next()).await {
             match &ev {
                 Ok(StreamEvent::Error(msg, _)) if msg.contains("4026") => { hit_4026 = true; break; }
                 Ok(StreamEvent::Done { .. }) => { empty_done = true; buffered.push(ev); break; }
@@ -550,6 +547,11 @@ pub async fn chat_stream(
                     let bs = capture_session(upstream::into_sse_stream(resp.bytes_stream()), key, cont, st.consumed, st.last_user_text);
                     return Ok(upstream::parse_trae_v5_sse(bs, declared));
                 }
+            }
+            // 空轮且没有可续轮的内部工具调用：绝不把空 Done 交给客户端（DSH 会报
+            // `returned a completed response with no content`），清会话用首轮内联历史重试一次。
+            if attempt == 0 {
+                session_drop(&key); attempt += 1; continue;
             }
         }
         return Ok(Box::pin(futures_util::stream::iter(buffered).chain(stream)));
