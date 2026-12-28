@@ -1552,8 +1552,7 @@ async fn dispatch_once(
             // X-Harness:true + 15 位 device_id）。2026-12-26 起旧 llm_utils_chat /
             // create_agent_task 对非官方客户端统一 4011 access_rejected；v5 实测仍通。
             if !intl && !enterprise {
-                let v5_body = crate::trae_v5::chat_body(messages, system, model, tools, tool_choice);
-                match crate::trae_v5::chat_stream(cred, &v5_body).await {
+                match crate::trae_v5::chat_stream(cred, messages, system, model, tools, tool_choice).await {
                     Ok(s) => return Ok(s),
                     Err(e) => eprintln!("[gateway] Trae v5 通道失败，回退旧通道：{e}"),
                 }
