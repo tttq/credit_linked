@@ -235,17 +235,32 @@ fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collec
 /// The renderer passes -60 * getTimezoneOffset() (east positive).
 #[cfg(unix)]
 fn timezone_offset_secs() -> Option<String> {
+    // macOS 与 Linux 的 struct tm 布局不同：macOS 在 tm_isdst 后有 tm_gmtoff，
+    // 按 Linux 布局读数会把 tm_gmtoff 当成 minutes_west，算出 -6 而不是 +28800，
+    // 服务端据此报 `1406010011 invalid timezone_id`。分别按目标平台布局读取。
     #[repr(C)]
-    struct Tz { minutes_west: std::os::raw::c_int, is_dst: std::os::raw::c_int, _rest: [std::os::raw::c_int; 40] }
-    extern "C" { fn tzset(); fn localtime_r(t: *const i64, out: *mut Tz) -> *mut Tz; }
+    struct Tm {
+        sec: i32, min: i32, hour: i32, mday: i32, mon: i32, year: i32,
+        wday: i32, yday: i32, isdst: i32,
+        #[cfg(target_os = "macos")]
+        gmtoff: i64,
+        #[cfg(not(target_os = "macos"))]
+        _pad: [i32; 40],
+    }
+    extern "C" { fn tzset(); fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm; }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
-    let now = i64::try_from(now).ok()?;
     let now_ptr: *const i64 = &now;
     unsafe { tzset(); }
-    let mut zone = Tz { minutes_west: 0, is_dst: 0, _rest: [0; 40] };
+    let mut zone = Tm { sec: 0, min: 0, hour: 0, mday: 0, mon: 0, year: 0, wday: 0, yday: 0, isdst: 0,
+        #[cfg(target_os = "macos")] gmtoff: 0,
+        #[cfg(not(target_os = "macos"))] _pad: [0; 40],
+    };
     let ok = unsafe { !localtime_r(now_ptr, &mut zone).is_null() };
-    let minutes = -i64::from(zone.minutes_west);
-    (ok && (-19 * 12 * 60..=22 * 60).contains(&minutes)).then(|| minutes.to_string())
+    #[cfg(target_os = "macos")]
+    let seconds = zone.gmtoff;
+    #[cfg(not(target_os = "macos"))]
+    let seconds = { extern "C" { fn timezone() -> i64; } unsafe { timezone() } };
+    (ok && (-19 * 3600..=22 * 3600).contains(&seconds)).then(|| seconds.to_string())
 }
 
 #[cfg(not(unix))]
@@ -283,13 +298,29 @@ fn desktop_url_and_yy(path: &str, body: &str, ms: i64, fixed_device: Option<&str
         .unwrap_or_else(|| default_device_id(seed));
     let offset = timezone_offset_secs().ok_or_else(|| PlatformError::Local("无法确定本地时区偏移".into()))?;
     let uid = numeric_device_id(user_id).unwrap_or_else(|| "0".to_string());
+    // 2026-12-28 逆向 MiniMax Code 3.1.30（app.asar 模块 165776.mC + 198304 拦截器）：
+    // 服务端用整套设备指纹给签到面板分桶；少了 uuid/os_name/browser_*/screen_* 或带了
+    // 非官方的 timezone_id/region，claim 会回 claim_result=1 但不落地（下次 status 仍 scene=4）。
+    // 参数顺序参与 yy 签名，必须与官方 URLSearchParams 顺序一致。
+    let (os_name, browser_platform) = match std::env::consts::OS {
+        "macos" => ("macOS", "MacIntel"),
+        "windows" => ("Windows", "Win32"),
+        _ => ("Linux", "Linux x86_64"),
+    };
+    let uuid = stable_uuid();
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+    let mem_gb = system_memory_gb();
     let params: Vec<(&str, String)> = vec![
         ("device_platform", "web".into()), ("biz_id", "3".into()), ("app_id", "3001".into()),
         ("version_code", "22201".into()), ("unix", ms.to_string()), ("timezone_offset", offset),
-        ("timezone_id", "Asia/Shanghai".into()),
-        ("sys_language", "zh".into()), ("lang", "zh".into()), ("device_id", device),
-        ("user_id", uid), ("client", "desktop".into()), ("region", "cn".into()),
         ("is_desktop", "1".into()), ("desktop_version", "3.1.30".into()),
+        ("sys_language", "zh".into()), ("lang", "zh".into()),
+        ("uuid", uuid), ("device_id", device),
+        ("os_name", os_name.into()), ("browser_name", "Chrome".into()),
+        ("device_memory", mem_gb.to_string()), ("cpu_core_num", cores.to_string()),
+        ("browser_language", "zh-CN".into()), ("browser_platform", browser_platform.into()),
+        ("user_id", uid), ("screen_width", "2560".into()), ("screen_height", "1600".into()),
+        ("client", "desktop".into()),
     ];
     let query = params.iter().map(|(k,v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
     // 关键：官方 wQ(url, params) 返回的是 `/path?...`，yy 只对相对路径做 encodeURIComponent，
@@ -298,6 +329,57 @@ fn desktop_url_and_yy(path: &str, body: &str, ms: i64, fixed_device: Option<&str
     let url = format!("{DESKTOP_BASE}{path_query}");
     let yy = format!("{}_{}{}ooui", crate::adapters::trae::urlencoding_lite(&path_query), if body.is_empty() { "{}" } else { body }, hex(&md5::compute(ms.to_string()).0));
     Ok((url, hex(&md5::compute(yy).0)))
+}
+
+/// 与官方 localStorage `UNIQUE_USER_ID` 同形态的稳定 UUID（逐安装派生，不随请求变化）。
+fn stable_uuid() -> String {
+    let home = dirs::home_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let s = hex(&md5::compute(format!("minimax-code-uuid\0{home}").as_bytes()).0);
+    format!("{}-{}-{}-{}-{}", &s[0..8], &s[8..12], &s[12..16], &s[16..20], &s[20..32])
+}
+
+/// 物理内存 GB（对齐 navigator.deviceMemory；读不到回退 8）。
+fn system_memory_gb() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output() {
+            if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+                return (bytes / (1024 * 1024 * 1024)).max(1);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
+            if let Some(kb) = s.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()) {
+                return (kb / (1024 * 1024)).max(1);
+            }
+        }
+    }
+    8
+}
+
+/// 官方桌面端时间：`Date.parse(new Date().toString())` 截断到整秒（毫秒为 000）。
+fn official_unix_ms(ms: i64) -> i64 { (ms / 1000) * 1000 }
+
+/// 官方 3.1.30 renderer 发送的浏览器头（主进程共享鉴权并改为 Bearer）。
+fn desktop_headers(token: &str, sec: &str, sig: &str, yy: &str) -> Vec<(String, String)> {
+    let ua = match std::env::consts::OS {
+        "macos" => "MiniMaxAgent Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) MiniMax/3.1.30 Chrome/148.0.7778.280 Safari/537.36",
+        "windows" => "MiniMaxAgent Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) MiniMax/3.1.30 Chrome/148.0.7778.280 Safari/537.36",
+        _ => "MiniMaxAgent Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) MiniMax/3.1.30 Chrome/148.0.7778.280 Safari/537.36",
+    };
+    vec![
+        ("Authorization".into(), format!("Bearer {token}")),
+        ("User-Agent".into(), ua.into()),
+        ("Origin".into(), DESKTOP_BASE.into()),
+        ("Referer".into(), format!("{DESKTOP_BASE}/")),
+        ("Accept".into(), "application/json, text/plain, */*".into()),
+        ("Content-Type".into(), "application/json".into()),
+        ("x-timestamp".into(), sec.to_string()),
+        ("x-signature".into(), sig.to_string()),
+        ("yy".into(), yy.to_string()),
+    ]
 }
 
 /// Signed desktop transport gives Result.data as JSON text; decode exactly once.
@@ -332,13 +414,12 @@ async fn desktop_request(c: &Cred, path: &str, body: &str, ms: i64) -> Result<Va
 async fn desktop_request_with_token(c: &Cred, bearer: &str, path: &str, body: &str, ms: i64) -> Result<Value, PlatformError> {
     let real_uid = c.meta.get("realUserId").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&c.uid);
     let seed = format!("{}:{}", c.uid, c.meta.get("accountKey").and_then(Value::as_str).unwrap_or(""));
+    let ms = official_unix_ms(ms);
     let (url, yy) = desktop_url_and_yy(path, body, ms, c.meta.get("deviceId").and_then(Value::as_str), real_uid, &seed)?;
     let sec = ms.div_euclid(1000).to_string();
     let sig_input = format!("{sec}I*7Cf%WZ#S&%1RlZJ&C2{body}");
     let sig = hex(&md5::compute(sig_input).0);
-    let hs = [("Authorization".to_string(), format!("Bearer {bearer}")),
-        ("Content-Type".to_string(), "application/json".to_string()), ("Accept".into(), "application/json".into()), ("x-timestamp".into(), sec),
-        ("x-signature".into(), sig), ("yy".into(), yy)];
+    let hs = desktop_headers(bearer, &sec, &sig, &yy);
     // Status has no body. Empty string is not JSON and must remain unset on the wire.
     let payload = if body.is_empty() { None } else { Some(serde_json::from_str::<Value>(body).map_err(|e| PlatformError::Format(e.to_string()))?) };
     // 官方 axios 对无 body 的接口用 GET（profile/signin status），有 body 的用 POST。
@@ -390,20 +471,16 @@ fn valid_panel(d: &Value) -> Result<i64, PlatformError> {
     days.iter().find(|d| d.get("is_today").and_then(Value::as_bool) == Some(true)).and_then(|v| number(v, "status")).map(|v| v as i64).ok_or_else(bad)
 }
 
-/// scene: 0 Unknown / 1 First / 2 Active / 3 Completed / 4 Broken。
-/// 2026-12-28 实测：scene=4 的面板残留 `status=2` 占位，claim 会返回
-/// `claim_result=1` 并回显 `panel.scene=2, status=3`，但**不落地**——紧接着回读
-/// `/signin/status` 仍是 `scene=4, status=2`，会员额度也不增加。只有 Active/First
-/// 才允许真正领取，Broken 不能记为「已领取」。
+/// 官方 `isSigninPanelClaimable`（app.asar 581781.IT）只依据 days 中是否存在 status=2，
+/// scene 只做面板合法性校验。scene=4 是请求参数不对时服务端给的分桶占位，
+/// 对齐 3.1.30 完整参数后 claim 能真正落地并切回 scene=2。
 fn state_from_panel(panel: &Value) -> Result<CheckinState, PlatformError> {
     let st = valid_panel(panel)?;
-    let scene = number(panel, "scene").unwrap_or(-1.0) as i64;
-    let open = matches!(scene, 1 | 2);
     Ok(CheckinState {
         checked: st == 3,
-        claimable: st == 2 && open,
+        claimable: st == 2,
         requires_manual: Some(false),
-        reward_amount: if st == 2 && open { today_points(panel) } else { None },
+        reward_amount: today_points(panel),
         raw: panel.clone(),
     })
 }
@@ -566,16 +643,16 @@ mod tests {
     }
 
     #[test]
-    fn scene_broken_panel_with_claimable_today_is_not_claimable() {
+    fn scene_broken_panel_with_claimable_today_is_claimable() {
         let today=json!({"day_no":"1","is_today":true,"status":"2","points":"400"});
         let mut days:Vec<Value>=(2..=7).map(|n|json!({"day_no":n.to_string(),"is_today":false,"status":1,"points":"400","bonus_points":"0"})).collect();
         days.insert(0,today);
         let panel=json!({"days":days,"scene":"4"});
         let st=state_from_panel(&panel).unwrap();
-        // scene=4 Broken：claim 会回 claim_result=1 但不落地，绝不能判为可领取 / 已领取
-        assert!(!st.claimable, "Broken 面板的 status=2 是占位，不能发起领取");
+        // 官方 isSigninPanelClaimable 只依 status=2，scene 只做合法性校验
+        assert!(st.claimable);
         assert!(!st.checked);
-        assert_eq!(st.reward_amount, None);
+        assert_eq!(st.reward_amount, Some(400.0));
         let mut claimed=panel.clone();
         claimed["days"][0]["status"]=json!("3");
         let st=state_from_panel(&claimed).unwrap();
@@ -583,11 +660,6 @@ mod tests {
         let mut disabled=panel.clone();
         disabled["days"][0]["status"]=json!("4");
         assert!(!state_from_panel(&disabled).unwrap().claimable);
-        // Active/First 场景下的 status=2 才是真正可领取
-        let mut active=panel.clone(); active["scene"]=json!("2");
-        let st=state_from_panel(&active).unwrap();
-        assert!(st.claimable && !st.checked);
-        assert_eq!(st.reward_amount, Some(400.0));
     }
 
     #[test]
