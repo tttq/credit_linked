@@ -1029,11 +1029,10 @@ impl Pump {
             idx += 1;
         }
         if idx == 0 && !dropped.is_empty() {
-            // 只回了内部工具调用：回一条系统提示（不静默丢弃），让模型直接自己完成。
-            out.push(StreamEvent::Text(format!(
-                "（系统提示）工具 {} 在当前客户端不可用，请不要调用它，直接完成上面这项工作。",
-                dropped.join(" / ")
-            )));
+            // 只回了内部工具调用（ToolSearch / Task …）：不要向客户端回「不可用」提示——
+            // 那会写进对话历史、让模型反复纠结工具。这里静默结束空轮，由 trae_v5::chat_stream
+            // 用 tool_results 自动续一轮，把模型引回已声明的 MCP 工具。
+            let _ = dropped;
             out.push(StreamEvent::Done { finish: "stop".into() });
             return out;
         }
