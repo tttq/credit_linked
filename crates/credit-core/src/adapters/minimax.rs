@@ -390,16 +390,32 @@ fn valid_panel(d: &Value) -> Result<i64, PlatformError> {
     days.iter().find(|d| d.get("is_today").and_then(Value::as_bool) == Some(true)).and_then(|v| number(v, "status")).map(|v| v as i64).ok_or_else(bad)
 }
 
-/// 官方 isSigninPanelClaimable 只依据 days 中是否存在 status=2，scene 只做面板合法性校验。
+/// scene: 0 Unknown / 1 First / 2 Active / 3 Completed / 4 Broken。
+/// 2026-12-28 实测：scene=4 的面板残留 `status=2` 占位，claim 会返回
+/// `claim_result=1` 并回显 `panel.scene=2, status=3`，但**不落地**——紧接着回读
+/// `/signin/status` 仍是 `scene=4, status=2`，会员额度也不增加。只有 Active/First
+/// 才允许真正领取，Broken 不能记为「已领取」。
 fn state_from_panel(panel: &Value) -> Result<CheckinState, PlatformError> {
     let st = valid_panel(panel)?;
+    let scene = number(panel, "scene").unwrap_or(-1.0) as i64;
+    let open = matches!(scene, 1 | 2);
     Ok(CheckinState {
         checked: st == 3,
-        claimable: st == 2,
+        claimable: st == 2 && open,
         requires_manual: Some(false),
-        reward_amount: today_points(panel),
+        reward_amount: if st == 2 && open { today_points(panel) } else { None },
         raw: panel.clone(),
     })
+}
+
+/// 领取后回读官方状态，确认奖励真的落地（防 claim_result=1 空回执误报成功）。
+/// 返回 true = 已确认落地；false = 仍是可领取 / 面板不可用。
+async fn claim_landed(c: &Cred, bearer: &str) -> bool {
+    let Ok(v) = desktop_request_with_token(c, bearer, "/minimax-cloud/api/v1/signin/status", "", now_ms()).await else { return false };
+    let Ok(panel) = data_object(&v) else { return false };
+    let Ok(st) = valid_panel(panel) else { return false };
+    let scene = number(panel, "scene").unwrap_or(-1.0) as i64;
+    st == 3 || scene == 3
 }
 
 /// MiniMax Code 适配器（agent.minimax.cn 业务 API）
@@ -468,7 +484,14 @@ impl Adapter for MiniMaxAdapter {
         valid_panel(d.get("panel").ok_or_else(bad)?)?;
         let Some(r)=number(d,"claim_result") else { return Ok(Receipt { status:"needs-action".into(), amount:None, message:Some("MiniMax 尚未返回可确认的领取回执，请查看官方签到面板，勿重复领取".into()) }); };
         match r as i64 {
-            1 => Ok(Receipt { status:"success".into(), amount:number(d,"points"), message:None }),
+            1 => {
+                // 回执不能单独作为成功依据：scene=4 时会给 claim_result=1 但状态不落地。
+                if claim_landed(c, &bearer).await || claim_landed(c, &c.token).await {
+                    Ok(Receipt { status:"success".into(), amount:number(d,"points"), message:None })
+                } else {
+                    Ok(Receipt { status:"failed".into(), amount:None, message:Some("MiniMax 领取回执显示成功，但官方状态仍为可领取（积分未到账），未记为成功；请稍后重试或在官方客户端签到".into()) })
+                }
+            }
             2 => Ok(Receipt { status:"already".into(), amount:number(d,"points"), message:Some("今日已领过".into()) }),
             _ => Ok(Receipt { status:"needs-action".into(), amount:None, message:Some("MiniMax 未确认领取结果，请查看当日签到面板，勿重复领取".into()) }),
         }
@@ -543,15 +566,16 @@ mod tests {
     }
 
     #[test]
-    fn scene_broken_panel_with_claimable_today_is_claimable() {
+    fn scene_broken_panel_with_claimable_today_is_not_claimable() {
         let today=json!({"day_no":"1","is_today":true,"status":"2","points":"400"});
         let mut days:Vec<Value>=(2..=7).map(|n|json!({"day_no":n.to_string(),"is_today":false,"status":1,"points":"400","bonus_points":"0"})).collect();
         days.insert(0,today);
         let panel=json!({"days":days,"scene":"4"});
         let st=state_from_panel(&panel).unwrap();
-        assert!(st.claimable, "官方只看 status=2，scene=4 不能挡住领取");
+        // scene=4 Broken：claim 会回 claim_result=1 但不落地，绝不能判为可领取 / 已领取
+        assert!(!st.claimable, "Broken 面板的 status=2 是占位，不能发起领取");
         assert!(!st.checked);
-        assert_eq!(st.reward_amount, Some(400.0));
+        assert_eq!(st.reward_amount, None);
         let mut claimed=panel.clone();
         claimed["days"][0]["status"]=json!("3");
         let st=state_from_panel(&claimed).unwrap();
@@ -559,6 +583,11 @@ mod tests {
         let mut disabled=panel.clone();
         disabled["days"][0]["status"]=json!("4");
         assert!(!state_from_panel(&disabled).unwrap().claimable);
+        // Active/First 场景下的 status=2 才是真正可领取
+        let mut active=panel.clone(); active["scene"]=json!("2");
+        let st=state_from_panel(&active).unwrap();
+        assert!(st.claimable && !st.checked);
+        assert_eq!(st.reward_amount, Some(400.0));
     }
 
     #[test]
