@@ -96,6 +96,17 @@ fn session_key(cred: &Cred, model: &str, system: &str, messages: &[Value]) -> St
     h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()[..32].to_string()
 }
 
+/// 按 UTF-8 字符边界安全截断内联历史：保留开头（初始任务）+ 结尾（最近对话/工具结果）。
+fn truncate_inline_prompt(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars { return s.to_string(); }
+    let head = max_chars / 5;
+    let tail = max_chars - head;
+    let head_s: String = s.chars().take(head).collect();
+    let tail_s: String = s.chars().skip(total - tail).collect();
+    format!("{head_s}\n\n...[earlier conversation truncated: {} chars omitted]...\n\n{tail_s}", total - max_chars)
+}
+
 fn text_of(m: &Value) -> String {
     fn part(v: &Value) -> String {
         match v {
@@ -206,6 +217,12 @@ fn tool_capabilities(tools: &[Value], tool_choice: Option<&Value>) -> Option<Val
         let schema = f.get("parameters").cloned().unwrap_or_else(|| json!({"type":"object","properties":{}}));
         let schema = if schema.is_string() { schema.as_str().unwrap_or("{}").to_string() } else { schema.to_string() };
         let desc = f.get("description").and_then(Value::as_str).unwrap_or("");
+        // DSH PTC 的 tools.* 参数名固定；模型常把 read/read_image 的 file_path 写成 path
+        // 导致 `invalid arguments: missing required property "file_path"`。在工具描述里直接
+        // 给出精确签名，减少这类参数错误。
+        let desc = if name == "run_code" {
+            format!("{desc}\n\nExact DSH PTC tools.* argument names (do not guess): tools.read({{ file_path, offset?, limit? }}), tools.read_image({{ file_path }}), tools.write({{ file_path, content }}), tools.edit({{ file_path, old_string, new_string }}), tools.apply_patch({{ input }}), tools.bash({{ description, command }}), tools.glob({{ pattern }}), tools.grep({{ pattern }}). Never pass `path` to read or read_image — the required key is `file_path`.")
+        } else { desc.to_string() };
         defs.push(json!({"name": safe, "label": safe, "full_label": full, "description": desc, "input_schema": schema}));
         safes.push(safe);
         labels.push(full);
@@ -327,6 +344,11 @@ fn build_chat_body(
 
     // 首轮 / 会话失效：把完整对话内联进 user_message，system 进 raw_rules。
     let (prompt, sys_msgs) = crate::trae_agent::flatten(messages).unwrap_or((String::new(), String::new()));
+    // Trae CN v5 对单条超长 user_message 会触发服务端 compaction，若此前没有建立
+    // context_id/history_id_list 则返回 4026 `no consumed history prefix available for
+    // compaction`（实测 DSH 子代理 165 条消息内联成 543KB 时稳定触发，fresh 重试同样 4026）。
+    // 内联历史硬上限截断：保留开头任务与最近的对话/工具结果。
+    let prompt = truncate_inline_prompt(&prompt, 100_000);
     let mut sys = String::new();
     if !system.trim().is_empty() { sys.push_str(system.trim()); }
     if !sys_msgs.trim().is_empty() {
