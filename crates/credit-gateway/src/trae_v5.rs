@@ -407,10 +407,22 @@ pub async fn chat_stream(
     tool_choice: Option<&Value>,
 ) -> Result<EventStream, String> {
     let state = session_get(&session_key(cred, model, messages));
-    let (body, key, consumed) = build_chat_body(cred, messages, system, model, tools, tool_choice, state.as_ref());
-    let mut req = upstream::stream_client().post(TRAE_V5_URL).json(&body);
-    for (k, v) in headers(cred) { req = req.header(k, v); }
-    let resp = upstream::send_sse(req).await?;
+    let (mut body, mut key, mut consumed) = build_chat_body(cred, messages, system, model, tools, tool_choice, state.as_ref());
+    // 续轮若撞上服务端上下文 scope 失效（403 5100013 context scope does not match
+    // the request），清掉缓存会话并用首轮内联历史重试一次，避免落到旧通道 4011。
+    let mut retried_fresh = false;
+    let resp = loop {
+        match send_v5(cred, &body).await {
+            Ok(r) => break r,
+            Err(e) if !retried_fresh && (e.contains("5100013") || e.to_ascii_lowercase().contains("context scope")) => {
+                session_drop(&key);
+                let (fresh, key2, consumed2) = build_chat_body(cred, messages, system, model, tools, tool_choice, None);
+                body = fresh; key = key2; consumed = consumed2;
+                retried_fresh = true;
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let declared: std::collections::HashSet<String> = body
         .pointer("/run_context/capabilities/available_tool_list")
         .and_then(Value::as_array)
@@ -420,4 +432,10 @@ pub async fn chat_stream(
         .unwrap_or_default();
     let byte_stream = capture_session(upstream::into_sse_stream(resp.bytes_stream()), key, body, consumed);
     Ok(upstream::parse_trae_v5_sse(byte_stream, declared))
+}
+
+async fn send_v5(cred: &Cred, body: &Value) -> Result<reqwest::Response, String> {
+    let mut req = upstream::stream_client().post(TRAE_V5_URL).json(body);
+    for (k, v) in headers(cred) { req = req.header(k, v); }
+    upstream::send_sse(req).await
 }
